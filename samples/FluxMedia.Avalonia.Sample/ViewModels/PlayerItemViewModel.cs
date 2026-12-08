@@ -2,6 +2,7 @@ using Avalonia.Threading;
 using FluxMedia.Avalonia.Sample.Commands;
 using FluxMedia.Avalonia.Sample.Infrastructure;
 using FluxMedia.Avalonia.Sample.Models;
+using FluxMedia.Core.Errors;
 using FluxMedia.Playback;
 using System.Windows.Input;
 
@@ -21,6 +22,16 @@ public sealed class PlayerItemViewModel : NotifyObject, IDisposable
     /// 诊断信息刷新计时器。
     /// </summary>
     private readonly DispatcherTimer _diagnosticTimer;
+
+    /// <summary>
+    /// 读取视频显示计数。
+    /// </summary>
+    private readonly Func<FluxPlayerViewDiagnosticInfo?> _readVideoDiagnostics;
+
+    /// <summary>
+    /// 下次输出终端快照的时间。
+    /// </summary>
+    private long _nextDiagnosticLogAt;
 
     /// <summary>
     /// 播放诊断文本。
@@ -45,10 +56,13 @@ public sealed class PlayerItemViewModel : NotifyObject, IDisposable
     /// <summary>
     /// 关联外部播放器并初始化示例面板。
     /// </summary>
-    public PlayerItemViewModel(Player player, Func<Task<string?>> browse)
+    public PlayerItemViewModel(Player player, Func<Task<string?>> browse, Func<FluxPlayerViewDiagnosticInfo?> readVideoDiagnostics)
     {
         Player = player;
         _browse = browse;
+        _readVideoDiagnostics = readVideoDiagnostics;
+        if (OperatingSystem.IsLinux())
+            Player.Faulted += OnPlayerFaulted;
         BrowseCommand = new AsyncRelayCommand(BrowseAsync);
         OpenCommand = new AsyncRelayCommand(OpenAsync);
         StartRecordingCommand = new AsyncRelayCommand(StartRecordingAsync);
@@ -143,6 +157,8 @@ public sealed class PlayerItemViewModel : NotifyObject, IDisposable
         _disposed = true;
         _diagnosticTimer.Stop();
         _diagnosticTimer.Tick -= OnDiagnosticTick;
+        if (OperatingSystem.IsLinux())
+            Player.Faulted -= OnPlayerFaulted;
     }
 
     /// <summary>
@@ -227,6 +243,27 @@ public sealed class PlayerItemViewModel : NotifyObject, IDisposable
     private void OnDiagnosticTick(object? sender, EventArgs e) => UpdateDiagnostics();
 
     /// <summary>
+    /// 将播放错误写入 Linux 终端。
+    /// </summary>
+    private static void OnPlayerFaulted(object? sender, FluxMediaError error)
+        => Console.Error.WriteLine($"[{DateTimeOffset.Now:O}] Player={error.InstanceId:N} Error={error.Code} Message={error.Message}");
+
+    /// <summary>
+    /// 每秒记录一次播放时钟、缓冲和显示帧数。
+    /// </summary>
+    private void WriteDiagnosticSnapshot(PlaybackDiagnosticInfo? diagnostic)
+    {
+        var now = Environment.TickCount64;
+        if (Player.State is PlaybackState.Created or PlaybackState.Disposed || now < _nextDiagnosticLogAt)
+            return;
+        _nextDiagnosticLogAt = now + 1000;
+        var view = _readVideoDiagnostics();
+        var audio = FormattableString.Invariant($"AudioState={diagnostic?.AudioOutputDeviceState ?? "-"} AudioAvailable={diagnostic?.AudioOutputAvailable} AudioTrack={diagnostic?.AudioStreamIndex} AudioTimeMs={diagnostic?.AudioCurrentTime?.TotalMilliseconds:F0} AudioBufferedMs={diagnostic?.Health?.AudioBufferedDuration?.TotalMilliseconds:F0}");
+        var video = FormattableString.Invariant($"VideoBufferedMs={diagnostic?.VideoBufferedDuration?.TotalMilliseconds:F0} Received={view?.ReceivedFrameCount} Rendered={view?.RenderedFrameCount} Display={view?.PresentationPipeline} DisplayError={view?.GpuPresentationError}");
+        Console.Error.WriteLine(FormattableString.Invariant($"[{DateTimeOffset.Now:O}] Player={Player.InstanceId:N} State={Player.State} PositionMs={Player.Position.TotalMilliseconds:F0} Seek={diagnostic?.LastSeek?.RequestId} {audio} {video}"));
+    }
+
+    /// <summary>
     /// 刷新播放和录制诊断文本。
     /// </summary>
     private void UpdateDiagnostics()
@@ -236,6 +273,8 @@ public sealed class PlayerItemViewModel : NotifyObject, IDisposable
             return;
         }
         var diagnostic = Player.GetDiagnosticInfo();
+        if (OperatingSystem.IsLinux())
+            WriteDiagnosticSnapshot(diagnostic);
         var recording = Player.GetRecordingDiagnosticInfo();
         RecordingText = recording is null ? "录制诊断暂不可用" : $"{recording.State} · 已写包 {recording.EncodedFrameCount}"
             + (recording.OutputFileSize.HasValue ? $" · {recording.OutputFileSize.Value} 字节" : string.Empty)

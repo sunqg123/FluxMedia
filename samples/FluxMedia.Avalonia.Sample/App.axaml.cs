@@ -29,13 +29,18 @@ public sealed partial class App : Application
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             var ffmpegRoot = ResolveFFmpegRoot();
-            Log.Initialize(Path.Combine("Logs", "Sample"), enabled: true);
-            Log.Info(nameof(App),
-                $"Event=SampleStarting PlaybackVersion={typeof(Player).Assembly.GetName().Version} Runtime={RuntimeInformation.FrameworkDescription} Architecture={RuntimeInformation.ProcessArchitecture}");
+            // 当前日志包只包含 Windows x64 的原生库。
+            var enableLogging = OperatingSystem.IsWindows() && RuntimeInformation.ProcessArchitecture == Architecture.X64;
+            if (enableLogging)
+            {
+                Log.Initialize(Path.Combine("Logs", "Sample"), enabled: true);
+                Log.Info(nameof(App),
+                    $"Event=SampleStarting PlaybackVersion={typeof(Player).Assembly.GetName().Version} Runtime={RuntimeInformation.FrameworkDescription} Architecture={RuntimeInformation.ProcessArchitecture}");
+            }
             FluxEngine.Start(new FluxEngineOptions
             {
                 FFmpegPath = ffmpegRoot,
-                EnableLogging = true,
+                EnableLogging = enableLogging,
                 MaxPlaybackRate = 20.0,
             });
             desktop.Exit += (_, _) =>

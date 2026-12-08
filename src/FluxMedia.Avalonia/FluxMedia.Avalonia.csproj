@@ -12,7 +12,7 @@
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
     <IncludeSymbols>false</IncludeSymbols>
-    <PackageReleaseNotes>FluxMedia $(FluxMediaVersion): updates FluxMedia.Playback to $(FluxMediaVersion) for the local playback audio/video synchronization fix.</PackageReleaseNotes>
+    <PackageReleaseNotes>Updates FluxMedia.Playback to $(FluxMediaVersion) with the OpenAL playback stall fix.</PackageReleaseNotes>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
     <PackageReadmeFile>README.md</PackageReadmeFile>

@@ -4,6 +4,7 @@ using Avalonia.Controls.Templates;
 using Avalonia.Interactivity;
 using Avalonia.Markup.Xaml;
 using Avalonia.Platform.Storage;
+using Avalonia.VisualTree;
 using FluxMedia.Avalonia.Sample.ViewModels;
 using FluxMedia.Playback;
 
@@ -141,9 +142,15 @@ public sealed partial class PlayerItemView : UserControl
     private void AttachPanel()
     {
         _panel?.Dispose();
-        _panel = DataContext is Player player ? new PlayerItemViewModel(player, BrowseMediaAsync) : null;
+        _panel = DataContext is Player player ? new PlayerItemViewModel(player, BrowseMediaAsync, ReadVideoDiagnostics) : null;
         _editor.DataContext = _panel;
     }
+
+    /// <summary>
+    /// 读取当前视频控件的显示快照。
+    /// </summary>
+    private FluxPlayerViewDiagnosticInfo? ReadVideoDiagnostics()
+        => _playbackControl.GetVisualDescendants().OfType<FluxPlayerView>().FirstOrDefault()?.GetDiagnosticInfo();
 
     /// <summary>
     /// 打开媒体文件选择窗口。

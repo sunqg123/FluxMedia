@@ -325,6 +325,10 @@ internal sealed partial class OpenALPlaybackOutput : IAudioOutputDevice
     {
         lock (_syncRoot)
         {
+            if (!PrepareOperation())
+                return TimeSpan.Zero;
+            // 写入线程等待缓冲下降时，也要回收已经播完的缓冲。
+            ReclaimProcessedBuffers();
             return DurationFromBytes(Interlocked.Read(ref _queuedBytes));
         }
     }

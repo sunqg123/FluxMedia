@@ -16,7 +16,7 @@
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
     <IncludeSymbols>false</IncludeSymbols>
-    <PackageReleaseNotes>FluxMedia $(FluxMediaVersion): fixes stalled video and audio/video desynchronization in local files with uneven packet interleaving. Bounded read-ahead lets one track receive packets while the other track is backed up. Native FFmpeg libraries must match the FFmpeg.AutoGen $(FFmpegAutoGenVersion) binding ABI.</PackageReleaseNotes>
+    <PackageReleaseNotes>Fixes a playback stall in the OpenAL audio backend by reclaiming completed buffers when measuring the remaining audio. Linux audio requires libopenal.so.1. Applications supply the native FFmpeg libraries that match the FFmpeg.AutoGen $(FFmpegAutoGenVersion) binding ABI.</PackageReleaseNotes>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);NU5128;CS1591</NoWarn>
   </PropertyGroup>
