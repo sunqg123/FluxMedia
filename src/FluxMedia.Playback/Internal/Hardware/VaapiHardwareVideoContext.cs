@@ -11,6 +11,11 @@ namespace FluxMedia.Playback.Internal.Hardware;
 internal sealed unsafe class VaapiHardwareVideoContext : IDisposable
 {
     /// <summary>
+    /// Linux VAAPI 所需的系统库。
+    /// </summary>
+    private static readonly string[] RequiredLibraries = ["libva.so.2", "libva-drm.so.2"];
+
+    /// <summary>
     /// 供 FFmpeg 选择硬件像素格式的回调。
     /// </summary>
     private readonly AVCodecContext_get_format _getFormat;
@@ -58,6 +63,15 @@ internal sealed unsafe class VaapiHardwareVideoContext : IDisposable
             {
                 error = "The selected FFmpeg decoder does not expose a VAAPI hardware configuration.";
                 return false;
+            }
+
+            foreach (var library in RequiredLibraries)
+            {
+                if (!NativeLibraryCompat.TryLoadLinuxSystemLibrary(library))
+                {
+                    error = $"The VAAPI system library {library} could not be loaded.";
+                    return false;
+                }
             }
 
             var created = new VaapiHardwareVideoContext

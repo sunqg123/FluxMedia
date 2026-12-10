@@ -1,6 +1,6 @@
 # FluxMedia.Playback
 
-Single-assembly player package for FluxMedia.
+FFmpeg-based playback and recording for .NET Standard 2.1. Supports local video, network streams, and audio output without a UI framework dependency.
 
 ## Quick Start
 
@@ -48,7 +48,7 @@ Candidate build failures preserve playback; errors during irreversible commit fa
 Only valid new targets supersede pending requests. Cancellation after commit begins waits for the final outcome.
 Successful opening does not guarantee a custom initial rate was applied; inspect rate diagnostics and `RateBuildRejected` logs.
 Native libraries must include avfilter and the audio filters.
-Recording retains the original media timestamps.
+Recording remuxes compressed audio and video without changing their playback speed. Live recording continues while the preview is paused.
 
 Version 1.1.4 tightens the default rate range from arbitrary positive finite values to 0.1–10.
 Applications using values outside this range must configure the bounds in `FluxEngineOptions` before starting the engine; audio stage counts follow automatically.
@@ -63,7 +63,8 @@ Applications using values outside this range must configure the bounds in `FluxE
   implement INotifyPropertyChanged, or format display time strings. Core events run on the triggering thread.
   Avalonia controls manage PlayerBinding for UI notifications and two-way binding; headless callers use Player directly.
 - The default binding is FFmpeg.AutoGen 9.0.1.1 and requires matching FFmpeg 9 shared libraries.
-  Native libraries are supplied by the application.
+  Ship the matching native libraries for each operating system and process architecture. Linux audio also requires `libopenal.so.1`.
+  See the [FFmpeg deployment guide](https://github.com/sunqg123/FluxMedia/blob/main/docs/ffmpeg-deployment.md).
 - Configure FFmpeg through `FluxEngineOptions.FFmpegPath` or
   `FLUXMEDIA_FFMPEG_ROOT`.
 - FluxMedia uses a dedicated log instance. Set `FluxEngineOptions.EnableLogging`
@@ -71,7 +72,7 @@ Applications using values outside this range must configure the bounds in `FluxE
   directory by default, or to `FluxEngineOptions.LogDirectory` when configured.
   Engine shutdown drains the FluxMedia instance. The host manages its own logger.
   The bundled logging dependency currently supports Windows x64.
-- Camera and screen recording are not part of this package.
+- Network camera streams can be opened and recorded over supported protocols such as RTSP. Direct camera and screen capture are outside the playback API.
 
 `FFmpegLibraries.RequiredFileNames` lists the files required by the selected
 binding. `FFmpegLibraries.IsAvailable(directory)` checks file presence without

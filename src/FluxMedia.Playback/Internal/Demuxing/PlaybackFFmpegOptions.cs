@@ -37,8 +37,6 @@ internal static unsafe partial class PlaybackFFmpegOptions
         var values = new Dictionary<string, string>(StringComparer.Ordinal)
         {
             ["rw_timeout"] = ToMicroseconds(network.ReadTimeout),
-            ["timeout"] = ToMicroseconds(network.OpenTimeout),
-            ["stimeout"] = ToMicroseconds(network.OpenTimeout),
             ["probesize"] = Math.Max(4096, network.ProbeSize).ToString(System.Globalization.CultureInfo.InvariantCulture),
             ["analyzeduration"] = ToMicroseconds(network.AnalyzeDuration)
         };
@@ -46,6 +44,8 @@ internal static unsafe partial class PlaybackFFmpegOptions
         var protocol = MediaSourcePolicy.GetProtocol(source);
         if (protocol == "rtsp")
         {
+            // RTMP 的同名参数会启用监听，只给 RTSP 设置原生套接字超时。
+            values["timeout"] = ToMicroseconds(network.OpenTimeout);
             values["rtsp_transport"] = network.RtspTransport == RtspTransportMode.Udp ? "udp" : "tcp";
         }
         else if (network.ReconnectEnabled && (protocol is "http" or "https"))

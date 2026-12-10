@@ -21,7 +21,8 @@ private async Task AddAsync(string source)
 }
 ```
 
-应用先完成 FluxEngine.Start。动态列表使用 ObservableCollection，固定列表也可以使用 List。
+应用先完成 `FluxEngine.Start`。原生库按目标平台部署。[FFmpeg 部署说明](ffmpeg-deployment.md)
+动态列表使用 `ObservableCollection`，固定列表也可以使用 `List`。
 添加集合项不会自动播放；移除后仍需由应用调用 Player.DisposeAsync。
 集合增删、模板和控件属性修改应在 UI 线程执行。
 
@@ -104,7 +105,7 @@ D3D11 纹理写锁最多等待 1 秒，超时或失效沿用既有回退／故�
 控件和 Sample 不另设倍速边界，越界由核心返回失败，界面回读实际速度并显示操作错误。
 
 ```csharp
-// 启动时已配置 MaxPlaybackRate = 30，音频级数自动推算为五级。
+// 启动时已配置 MaxPlaybackRate = 20，音频级数自动推算为五级。
 playbackControl.PlaybackSpeeds = new[] { 0.1, 0.25, 0.6, 1.0, 1.3, 2.5, 4.0, 8.0, 10.0, 12.0, 16.0, 20.0 };
 // 清除使用方设置，恢复默认档位。
 playbackControl.ClearValue(FluxPlayerControl.PlaybackSpeedsProperty);

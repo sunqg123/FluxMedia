@@ -1,6 +1,6 @@
 # 项目引用示例
 
-通过 ProjectReference 使用当前两个库，演示 `ObservableCollection<Player>`、基础操作控件和自定义 UI。
+Sample 使用 .NET 10 和 Avalonia 12.0.4，通过项目引用演示多路播放、`ObservableCollection<Player>` 和自定义控制栏。
 
 ## 目录结构
 
@@ -29,7 +29,7 @@ Sample 在自己的 StandardControlBar 模板中定义播放按钮、进度和�
 勾选“精简控制栏”可在两个示例模板之间切换，录制与诊断区域保持常显。
 “自定义倍速档位”演示设置 0.1、0.25、0.6、1、1.3、1.8、2.5、4、8、10、12、16、20、25、30 倍，取消勾选后恢复播放器默认档位。
 倍速列表由 Sample 设置到 `FluxPlayerControl.PlaybackSpeeds`，不修改核心默认值；音视频共同响应目标倍速。
-核心默认范围为 0.1～10，自动推算四级音频滤镜；Sample 在 App.axaml.cs 调用 FluxEngine.Start 时将 FluxEngineOptions.MaxPlaybackRate 配置为 30，自动得到五级，无需另填预算。启动时统一校验，诊断显示当前上下限，Sample 不重复校验范围。
+核心默认范围为 0.1～10。Sample 在 `App.axaml.cs` 将上限配置为 20，自动推算五级音频滤镜。自定义列表中的 25 和 30 会被核心拒绝，界面回读实际倍速。
 倍速选择通过 PlayerBinding 显示核心已应用值，待应用标识显示在控制栏；诊断同时显示目标、实际值、请求编号、状态和错误。
 暂停时选择速度属于 Accepted，恢复后才提交；暂停中 Seek 会作废未提交目标并刷新选择器。
 按钮文字、布局及错误提示均由 Sample 定义；两个类库没有多语言处理或语言资源键。
@@ -39,10 +39,20 @@ Sample 在自己的 StandardControlBar 模板中定义播放按钮、进度和�
 集合所有者负责移除和释放 Player。卡片卸载只停止自己的诊断计时器，不停止播放器。
 详细用法见 [Avalonia 控件](../../docs/avalonia-controls.md)。
 
-## 原生依赖
+## 从源码运行
 
-Sample 的 ResolveFFmpegRoot 先检查 FLUXMEDIA_FFMPEG_ROOT，再从程序目录向父目录查找
-`FFmpeg/<RID>/native`，通过 FFmpegPath 传入核心，不向输出目录复制原生库。
-克隆仓库后执行 `git lfs pull`，获取 Windows x64 原生库和 Sample.mp4。
+从仓库根目录运行。Windows x64 先执行 `git lfs pull` 获取原生 DLL 和 `Sample.mp4`：
 
-应用先调用 FluxEngine.Start，成功后才创建播放器；退出时释放播放器并关闭引擎。
+```powershell
+dotnet run --project samples/FluxMedia.Avalonia.Sample
+```
+
+Linux x64 通过环境变量指定仓库里的 FFmpeg 目录。运行前确认系统已安装 OpenAL（`libopenal.so.1`）：
+
+```bash
+FLUXMEDIA_FFMPEG_ROOT="$PWD/FFmpeg/linux-x64" dotnet run --project samples/FluxMedia.Avalonia.Sample
+```
+
+Sample 先使用环境变量指定的有效目录，再尝试查找 `FFmpeg/<RID>/native`。业务项目如何共用初始化代码见 [FFmpeg 部署说明](../../docs/ffmpeg-deployment.md)。
+
+应用先调用 `FluxEngine.Start`，成功后创建播放器，退出时释放播放器并关闭引擎。直播可在暂停预览时继续录制，恢复时从下一个视频关键帧开始显示。

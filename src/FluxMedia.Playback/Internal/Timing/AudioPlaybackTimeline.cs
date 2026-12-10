@@ -6,6 +6,11 @@ namespace FluxMedia.Playback.Internal;
 internal sealed class AudioPlaybackTimeline
 {
     /// <summary>
+    /// 直播时间戳跨过队列丢包或源流间断时重新锚定的阈值。
+    /// </summary>
+    private static readonly TimeSpan LiveDiscontinuity = TimeSpan.FromMilliseconds(150);
+
+    /// <summary>
     /// 尚可能停留在设备中的倍速分段。
     /// </summary>
     private readonly LinkedList<(double WallStart, double MediaStart, double Rate)> _segments = new();
@@ -35,15 +40,15 @@ internal sealed class AudioPlaybackTimeline
     }
 
     /// <summary>
-    /// 按首个有效音频帧设置起点。
+    /// 建立轨道起点，直播输入跳变时为后续采样建立新时间段。
     /// </summary>
-    public void Start(TimeSpan position, double rate)
+    public void Anchor(TimeSpan position, double rate, bool isLive)
     {
-        if (_segments.Count != 0)
+        if (_segments.Count != 0 && (!isLive || position.TotalSeconds - _mediaSeconds < LiveDiscontinuity.TotalSeconds))
             return;
         _mediaSeconds = position.TotalSeconds;
         _lastRate = rate;
-        _segments.AddLast((0, _mediaSeconds, rate));
+        _segments.AddLast((_writtenSeconds, _mediaSeconds, rate));
     }
 
     /// <summary>

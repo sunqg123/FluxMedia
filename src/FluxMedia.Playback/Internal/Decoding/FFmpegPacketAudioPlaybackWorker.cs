@@ -1,8 +1,10 @@
 using FFmpeg.AutoGen;
+using FluxMedia.Core.Models;
 using FluxMedia.FFmpeg.Extensions;
 using FluxMedia.FFmpeg.Native;
 using FluxMedia.FFmpeg.Pipeline;
 using FluxMedia.Playback.Internal.Audio;
+using System.Diagnostics;
 
 namespace FluxMedia.Playback.Internal;
 
@@ -30,6 +32,11 @@ internal sealed unsafe class FFmpegPacketAudioPlaybackWorker : IDisposable
     /// 跳转预滚容差。
     /// </summary>
     private static readonly TimeSpan SeekPrerollTolerance = TimeSpan.FromMilliseconds(10);
+
+    /// <summary>
+    /// 单次等待视频首帧的上限，避免视频输入不足时阻塞整条管线。
+    /// </summary>
+    private static readonly TimeSpan VideoStartWait = TimeSpan.FromSeconds(2);
 
     /// <summary>
     /// 输出。
@@ -175,10 +182,22 @@ internal sealed unsafe class FFmpegPacketAudioPlaybackWorker : IDisposable
             var initialPosition = initialResync.Version > 0 ? initialResync.Position : _context.StartPosition;
             var nextFrameTime = initialPosition;
             TimeSpan? prerollDropUntil = initialPosition > TimeSpan.Zero ? initialPosition : null;
+            VideoFrameEpoch? audioStartedEpoch = null;
             void WritePcm(ReadOnlySpan<byte> pcm, int samples, double rate)
             {
-                if (_disposed || cancellationToken.IsCancellationRequested || _context.Resync().Version != lastResyncVersion)
+                var sync = _context.Resync();
+                if (_disposed || cancellationToken.IsCancellationRequested || sync.Version != lastResyncVersion)
                     return;
+                if (_output.IsAvailable && sync.FrameEpoch is { } epoch && !ReferenceEquals(epoch, audioStartedEpoch))
+                {
+                    var wait = Stopwatch.StartNew();
+                    while (!epoch.IsVideoReady && epoch.IsCurrent && !_disposed && wait.Elapsed < VideoStartWait)
+                    {
+                        if (cancellationToken.WaitHandle.WaitOne(10))
+                            return;
+                    }
+                    audioStartedEpoch = epoch;
+                }
                 // 控制预写量，让变速及时生效，并持续响应暂停和 Seek。
                 while (_output.IsAvailable && (_context.IsPaused() || _output.GetBufferedDuration() > TimeSpan.FromMilliseconds(150)))
                 {
@@ -202,8 +221,12 @@ internal sealed unsafe class FFmpegPacketAudioPlaybackWorker : IDisposable
             // 只在滤镜调用之间处理请求，不能在 WritePcm 内递归排空旧图。
             void ServiceControls()
             {
+                var sync = _context.Resync();
                 if (_disposed || cancellationToken.IsCancellationRequested || _context.IsPaused()
-                    || _context.Resync().Version != lastResyncVersion)
+                    || sync.Version != lastResyncVersion)
+                    return;
+                // 等首帧时不要进入会排出旧图尾音的不可逆提交。
+                if (_output.IsAvailable && sync.FrameEpoch is { IsVideoReady: false } epoch && !ReferenceEquals(epoch, audioStartedEpoch))
                     return;
                 SetOutputPaused(false, ref wasPaused);
                 tempo = ApplyRateRequest((AVCodecContext*)codecHandle, tempo!, sampleRate, outputChannels, lastResyncVersion, consume);
@@ -266,7 +289,7 @@ internal sealed unsafe class FFmpegPacketAudioPlaybackWorker : IDisposable
 
                         ServiceControls();
                         var activeTempo = tempo!;
-                        _timeline.Start(currentTime, activeTempo.Rate);
+                        _timeline.Anchor(currentTime, activeTempo.Rate, _context.IsLive);
                         activeTempo.Push(frame, consume);
                         ffmpeg.av_frame_unref(frame);
                     }

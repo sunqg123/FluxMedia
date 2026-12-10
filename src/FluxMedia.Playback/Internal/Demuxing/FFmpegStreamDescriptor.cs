@@ -9,9 +9,19 @@ namespace FluxMedia.FFmpeg.Pipeline;
 internal sealed unsafe class FFmpegStreamDescriptor : IDisposable
 {
     /// <summary>
+    /// 由解码帧确认的视频宽高。
+    /// </summary>
+    private sealed record VideoDimensions(int Width, int Height);
+
+    /// <summary>
     /// 复制保存的原生编解码参数指针。
     /// </summary>
     private AVCodecParameters* _codecParameters;
+
+    /// <summary>
+    /// 部分网络容器探测不到的实际尺寸，独立发布供录制使用。
+    /// </summary>
+    private VideoDimensions? _decodedVideoDimensions;
 
     /// <summary>
     /// 是否已释放资源。
@@ -90,6 +100,29 @@ internal sealed unsafe class FFmpegStreamDescriptor : IDisposable
                 throw new ObjectDisposedException(nameof(FFmpegStreamDescriptor));
             }
             return _codecParameters;
+        }
+    }
+
+    /// <summary>
+    /// 保存首个有效解码帧的尺寸。
+    /// </summary>
+    public void SetDecodedVideoDimensions(int width, int height)
+    {
+        if (width > 0 && height > 0)
+            Volatile.Write(ref _decodedVideoDimensions, new VideoDimensions(width, height));
+    }
+
+    /// <summary>
+    /// 复制封装参数，缺失的视频尺寸由解码帧补充。
+    /// </summary>
+    public void CopyRecordingParametersTo(AVCodecParameters* destination)
+    {
+        FFmpegErrorHelper.ThrowIfError(ffmpeg.avcodec_parameters_copy(destination, CodecParameters), "avcodec_parameters_copy");
+        if ((destination->width <= 0 || destination->height <= 0)
+            && Volatile.Read(ref _decodedVideoDimensions) is { } dimensions)
+        {
+            destination->width = dimensions.Width;
+            destination->height = dimensions.Height;
         }
     }
 

@@ -68,9 +68,9 @@ internal sealed unsafe class FFmpegPacketRemuxRecorder : IAsyncDisposable
     private readonly Dictionary<int, long> _timestampOffsets = new();
 
     /// <summary>
-    /// 各输出流最近写入的解码时间戳。
+    /// 各输出流最近写入数据包的时间信息。
     /// </summary>
-    private readonly Dictionary<int, long> _lastOutputDts = new();
+    private readonly Dictionary<int, (long Dts, long Duration, long SegmentBase)> _lastOutputTiming = new();
 
     /// <summary>
     /// FFmpeg 的原生容器上下文指针。
@@ -326,12 +326,20 @@ internal sealed unsafe class FFmpegPacketRemuxRecorder : IAsyncDisposable
         packet->dts = MapSegmentTimestamp(sourceDtsUs, outputStream->time_base);
         packet->pts = MapSegmentTimestamp(sourcePtsUs, outputStream->time_base);
         packet->duration = ffmpeg.av_rescale_q(packet->duration, inputTimeBase, outputStream->time_base);
+        var outputCodec = outputStream->codecpar;
+        if (packet->duration <= 0 && outputCodec->codec_type == AVMediaType.AVMEDIA_TYPE_AUDIO && outputCodec->sample_rate > 0)
+        {
+            var samples = ffmpeg.av_get_audio_frame_duration2(outputCodec, packet->size);
+            if (samples > 0)
+                packet->duration = ffmpeg.av_rescale_q(samples, new AVRational { num = 1, den = outputCodec->sample_rate }, outputStream->time_base);
+        }
 
-        NormalizeOutputTimestamps(packet, outputStream->index);
+        if (!TryNormalizeOutputTimestamps(packet, outputStream))
+            return;
         packet->stream_index = outputStream->index;
         packet->pos = -1;
         // 写入会清空数据包，提前保留时间线所需的值。
-        var outputTimestamp = packet->dts != ffmpeg.AV_NOPTS_VALUE ? packet->dts : packet->pts;
+        var outputTimestamp = packet->pts;
         var outputDuration = packet->duration;
         var write = ffmpeg.av_interleaved_write_frame(_formatContext, packet);
         FFmpegErrorHelper.ThrowIfError(write, "av_interleaved_write_frame");
@@ -368,6 +376,7 @@ internal sealed unsafe class FFmpegPacketRemuxRecorder : IAsyncDisposable
         {
             _segmentOutputBaseUs = _maxOutputEndUs;
             _segmentOriginUs = null;
+            _timestampOffsets.Clear();
         }
 
         lock (_syncRoot)
@@ -576,7 +585,7 @@ internal sealed unsafe class FFmpegPacketRemuxRecorder : IAsyncDisposable
             throw new InvalidOperationException("Failed to create recording output stream.");
         }
 
-        FFmpegErrorHelper.ThrowIfError(ffmpeg.avcodec_parameters_copy(outputStream->codecpar, inputStream.CodecParameters), "avcodec_parameters_copy");
+        inputStream.CopyRecordingParametersTo(outputStream->codecpar);
         outputStream->codecpar->codec_tag = 0;
         outputStream->time_base = inputStream.TimeBase;
         _outputStreams[inputStream.StreamIndex] = (nint)outputStream;
@@ -584,32 +593,44 @@ internal sealed unsafe class FFmpegPacketRemuxRecorder : IAsyncDisposable
     }
 
     /// <summary>
-    /// 修正输出时间戳，保持解码时间递增。
+    /// 根据当前轨道补齐缺失的时间戳，并保持解码时间递增。
     /// </summary>
-    private void NormalizeOutputTimestamps(AVPacket* packet, int outputStreamIndex)
+    private bool TryNormalizeOutputTimestamps(AVPacket* packet, AVStream* stream)
     {
-        if (packet->dts == ffmpeg.AV_NOPTS_VALUE)
-            return;
-        var offset = _timestampOffsets.TryGetValue(outputStreamIndex, out var currentOffset) ? currentOffset : 0;
-        var adjustedDts = packet->dts + offset;
-        if (_lastOutputDts.TryGetValue(outputStreamIndex, out var lastDts) && adjustedDts <= lastDts)
+        var index = stream->index;
+        _timestampOffsets.TryGetValue(index, out var offset);
+        var hasPrevious = _lastOutputTiming.TryGetValue(index, out var previous);
+        var hasAnchor = hasPrevious && previous.SegmentBase == _segmentOutputBaseUs;
+        var audio = stream->codecpar->codec_type == AVMediaType.AVMEDIA_TYPE_AUDIO;
+        var hasPts = packet->pts != ffmpeg.AV_NOPTS_VALUE;
+        var hasDts = packet->dts != ffmpeg.AV_NOPTS_VALUE;
+        if (!hasDts && !hasPts && !hasAnchor)
+            return false;
+
+        long dts;
+        if (hasDts)
+            dts = packet->dts + offset;
+        else if (hasPts && (!hasAnchor || audio))
+            dts = packet->pts + offset;
+        else
+            dts = previous.Dts + Math.Max(1, previous.Duration > 0 ? previous.Duration : packet->duration);
+
+        if (audio && hasAnchor)
         {
-            offset += lastDts + 1 - adjustedDts;
-            _timestampOffsets[outputStreamIndex] = offset;
-            adjustedDts = packet->dts + offset;
+            // 重复时间戳按采样时长接续，保留后续能够自然衔接的源时间戳。
+            dts = Math.Max(dts, previous.Dts + Math.Max(1, previous.Duration));
+        }
+        else if (hasPrevious && dts <= previous.Dts)
+        {
+            offset += previous.Dts + 1 - dts;
+            _timestampOffsets[index] = offset;
+            dts = previous.Dts + 1;
         }
 
-        packet->dts = adjustedDts;
-        if (packet->pts != ffmpeg.AV_NOPTS_VALUE)
-        {
-            packet->pts += offset;
-            if (packet->pts < packet->dts)
-            {
-                packet->pts = packet->dts;
-            }
-        }
-
-        _lastOutputDts[outputStreamIndex] = packet->dts;
+        packet->dts = dts;
+        packet->pts = hasPts ? Math.Max(dts, packet->pts + offset) : dts;
+        _lastOutputTiming[index] = (dts, packet->duration, _segmentOutputBaseUs);
+        return true;
     }
 
     /// <summary>

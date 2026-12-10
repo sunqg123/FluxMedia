@@ -143,7 +143,7 @@ public sealed class PlayerBinding : INotifyPropertyChanged, IDisposable
         _publishedPosition = player.Position;
         _positionSeconds = _publishedPosition.TotalSeconds;
         _duration = player.Duration;
-        _durationSeconds = Math.Max(1, _duration?.TotalSeconds ?? 1);
+        _durationSeconds = _duration?.TotalSeconds ?? 1;
         _displaySecond = _publishedPosition.Ticks / TimeSpan.TicksPerSecond;
         _positionText = FormatTime(_publishedPosition);
         _durationText = _duration is { } duration ? FormatTime(duration) : "--:--:--";
@@ -450,7 +450,7 @@ public sealed class PlayerBinding : INotifyPropertyChanged, IDisposable
         var duration = Player.Duration;
         var durationChanged = duration != _duration;
         _duration = duration;
-        var durationSeconds = Math.Max(1, duration?.TotalSeconds ?? 1);
+        var durationSeconds = duration?.TotalSeconds ?? 1;
         var sliderMaximumChanged = durationSeconds != _durationSeconds;
         _durationSeconds = durationSeconds;
         var second = position.Ticks / TimeSpan.TicksPerSecond;

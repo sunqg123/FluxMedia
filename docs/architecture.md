@@ -62,7 +62,7 @@ Avalonia 显示位于独立的 `FluxMedia.Avalonia` 项目，自定义 UI 可直
 `PlaybackFFmpegOptions` 按协议生成参数，诊断部分按需从同一生成规则读取配置说明。
 网络打开与读取直接采用 Network.OpenTimeout / ReadTimeout；FFmpeg 原生退避上限和核心重试间隔分别由 FFmpegReconnectDelayMax、ReconnectDelay 管理。
 Seek 能力和倍速范围分别由 `PlaybackTimingPolicy`、`PlaybackRatePolicy` 维护。
-基础时序由 `PlaybackTimingPolicy` 在流信息就绪后确定，保存在解复用器中，
+基础时序由 `PlaybackTimingPolicy` 在流信息就绪后确定，HLS 默认使用时间戳调度，结果保存在解复用器中，
 再通过管线的工作上下文交给视频 Worker，避免读取和呈现各自判定媒体模式。
 
 解码工作器通过 `PlaybackWorkerContext` 共享媒体信息及实时控制入口，
@@ -81,7 +81,7 @@ Seek 能力和倍速范围分别由 `PlaybackTimingPolicy`、`PlaybackRatePolicy
 停止先取消请求并等待线程退出，再释放原生对象；引擎关闭等待播放器释放。
 改变管线的操作共用会话异步锁，旧管线通知不会修改新管线状态。
 管线持续观察解复用、解码及帧泵任务，任一失败即取消其余任务。
-正常结束时先排空解码数据，再完成帧泵，等待尾帧和尾音结束。
+正常结束时先排空解码数据，再完成帧泵，等待尾帧和尾音结束。时长已知时，会话在发布 Completed 前将位置更新到总时长。
 音视频工作器通过任务和操作结果传递错误；重连直接读取原生读取失败状态，不读取诊断字符串。
 释放阶段逐项执行清理并汇总异常，单项失败不跳过其余资源。
 退役返回清理结果，由命令层完成状态迁移后反馈异常，避免停留在过渡状态。
@@ -94,7 +94,7 @@ Seek 能力和倍速范围分别由 `PlaybackTimingPolicy`、`PlaybackRatePolicy
 
 数据包标记原生读取代次，解码器据此丢弃旧包并保留新位置首包。
 VideoFrameEpoch 在跳转开始或管线退役时失效，帧泵、公开读取和显示前都会检查。
-PlaybackSeekFrame 只接收本次代次的首帧，使用任务通知而非轮询诊断字段。
+PlaybackSeekFrame 只接收本代首帧。会话按帧代次读取预滚解码进展，决定是否继续等待首帧。
 目标首帧直接用于预览，再恢复常规音视频调度。
 待处理 Seek 可通过 FFmpeg 中断回调结束读包等待；打开和原生定位阶段不启用该条件。
 主动中断不计为网络超时，协议无法继续定位时沿用管线重建路径。
@@ -104,8 +104,8 @@ Seek 实际位置来自本代首个有效输出帧，原生定位完成只表示
 
 VideoFrame.Retain 保留帧租约，消费方负责释放。异步显示前可再次检查 IsCurrent。
 TimelineId 关联核心回调和显示提交；显示提交不等于物理屏幕扫描时刻。
-Windows 显示实现包含 CPU 位图与 D3D11 共享纹理路径，其它平台需分别确认。
-录制复用压缩包，控制器是录制器的唯一所有者，解复用器仅借用它投包；不负责修复上游码流损坏。
+Windows 可使用 D3D11 共享纹理与 CPU 位图显示。Linux 采用 CPU 位图显示，视频解码根据 VAAPI 可用性选择硬解或软解。音频由 Windows NAudio 或 Linux OpenAL 输出。
+录制复用源压缩包，控制器持有录制器。点播使用播放工作器已消费的数据包。直播在解复用阶段直接投包，暂停预览时继续录制。
 停止录制先解除投包关联，再异步等待写入线程排空、封装和释放。
 队列满、包复制或容器写入失败会终止本次录制，最终结果保留失败；失败实例释放后可重新开始。
 录制终态通过控制器转发到 Player.PlaybackChanged，不依赖诊断查询或播放进度；通知在写入线程之外执行。
@@ -115,7 +115,7 @@ Windows 显示实现包含 CPU 位图与 D3D11 共享纹理路径，其它平台
 ## 日志与依赖
 
 播放引擎与播放控件共用 FluxMedia 自己的 LogConverge 实例，在 FluxEngine.Start 初始化，由日志包管理输出和进程退出清理。
-FFmpegLibraries 从绑定常量生成平台库名，并检查完整目录及实际 ABI。
+FFmpegLibraries 从绑定常量生成平台库名。目录检查确认文件齐全，引擎启动时加载并校验实际 ABI。
 任意主版本支持尚未实现，直接原生结构布局仍是限制，见 [部署说明](ffmpeg-deployment.md)。
 Shared 中的 IsExternalInit 是 netstandard2.1 的 record/init 编译标记，不是业务兼容层。
 

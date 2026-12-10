@@ -20,7 +20,7 @@ internal static class PlaybackTimingPolicy
     /// <summary>
     /// 时序选项只控制输出节奏，不改变直播与点播权限。
     /// </summary>
-    public static PlaybackTimingMode Resolve(MediaSource source, PlaybackOptions options, TimeSpan duration)
+    public static PlaybackTimingMode Resolve(MediaSource source, PlaybackOptions options, TimeSpan duration, bool segmentedInput)
     {
         var requested = options.Network.TimingMode;
         if (requested is PlaybackTimingMode.PresentationTimestamp or PlaybackTimingMode.RealtimeLowLatency)
@@ -29,7 +29,8 @@ internal static class PlaybackTimingPolicy
         {
             throw new ArgumentOutOfRangeException(nameof(options.Network.TimingMode), requested, "时序模式不受支持。");
         }
-        if (source.Kind == MediaSourceKind.File || duration > TimeSpan.Zero)
+        // HLS 按片段交付数据，短时突发属于正常输入。
+        if (source.Kind == MediaSourceKind.File || duration > TimeSpan.Zero || segmentedInput)
             return PlaybackTimingMode.PresentationTimestamp;
         return options.Network.LowLatencyMode ? PlaybackTimingMode.RealtimeLowLatency : PlaybackTimingMode.PresentationTimestamp;
     }

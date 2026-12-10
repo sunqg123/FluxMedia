@@ -56,7 +56,6 @@ public sealed partial class App : Application
             };
             desktop.MainWindow = new MainWindow();
         }
-
         base.OnFrameworkInitializationCompleted();
     }
 
@@ -70,7 +69,6 @@ public sealed partial class App : Application
         {
             return environment;
         }
-
         var directory = new DirectoryInfo(AppContext.BaseDirectory);
         while (directory is not null)
         {
@@ -79,10 +77,8 @@ public sealed partial class App : Application
             {
                 return candidate;
             }
-
             directory = directory.Parent;
         }
-
         return null;
     }
 }

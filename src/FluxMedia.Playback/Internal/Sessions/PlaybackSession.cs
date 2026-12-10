@@ -18,6 +18,11 @@ internal sealed partial class PlaybackSession : AsyncMediaStateMachine<PlaybackS
     private static readonly TimeSpan SeekFirstFrameTimeout = TimeSpan.FromMilliseconds(1500);
 
     /// <summary>
+    /// 预滚持续推进时最多等待的首帧观察周期数。
+    /// </summary>
+    private const int SeekFirstFrameWaitIntervals = 4;
+
+    /// <summary>
     /// 位置通知间隔。
     /// </summary>
     private static readonly TimeSpan PositionNotificationInterval = TimeSpan.FromMilliseconds(100);
@@ -380,6 +385,13 @@ internal sealed partial class PlaybackSession : AsyncMediaStateMachine<PlaybackS
             return PlaybackResult.Success();
         if (_operationCts is null || _operationCts.IsCancellationRequested)
             ResetOperationLifetime();
+        if (State == PlaybackState.Paused && _pipeline is { IsCanceled: false, Completion.IsCompleted: false } livePipeline
+            && livePipeline.Demuxer.IsLive)
+        {
+            livePipeline.Demuxer.ResetLivePreview();
+            var sync = _resyncSignal.Request(TimeSpan.Zero);
+            _rates.Resync(sync.Version);
+        }
         _isPaused = false;
         _rates.Wake();
         _pauseAfterSeekFrame = false;
@@ -1021,17 +1033,26 @@ internal sealed partial class PlaybackSession : AsyncMediaStateMachine<PlaybackS
         var firstFrame = seek?.FirstFrame;
         if (firstFrame is null)
             return false;
+        var epoch = _resyncSignal.Snapshot().FrameEpoch;
+        var progress = epoch?.PrerollFrames ?? 0;
         using var wait = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        var deadline = Task.Delay(timeout, wait.Token);
-        var completed = await Task.WhenAny(firstFrame, deadline).ConfigureAwait(false);
-        if (completed == firstFrame)
+        for (var interval = 0; interval < SeekFirstFrameWaitIntervals; interval++)
         {
-            wait.Cancel();
-            var accepted = await firstFrame.ConfigureAwait(false);
-            _seeking.RecordFirstFrame(seek!.RequestId, accepted.Elapsed);
-            return true;
+            var deadline = Task.Delay(timeout, wait.Token);
+            if (await Task.WhenAny(firstFrame, deadline).ConfigureAwait(false) == firstFrame || firstFrame.IsCompleted)
+            {
+                wait.Cancel();
+                var accepted = await firstFrame.ConfigureAwait(false);
+                _seeking.RecordFirstFrame(seek!.RequestId, accepted.Elapsed);
+                return true;
+            }
+
+            cancellationToken.ThrowIfCancellationRequested();
+            var currentProgress = epoch?.PrerollFrames ?? 0;
+            if (epoch?.IsCurrent != true || currentProgress == progress)
+                break;
+            progress = currentProgress;
         }
-        cancellationToken.ThrowIfCancellationRequested();
         return false;
     }
 
@@ -1275,7 +1296,13 @@ internal sealed partial class PlaybackSession : AsyncMediaStateMachine<PlaybackS
             await StopRecordingCoreAsync(CancellationToken.None).ConfigureAwait(false);
             if (failure is null)
             {
+                // 最后一帧时间戳可能早于容器末尾，完成事件应读取到实际终点。
+                var duration = Duration;
+                if (duration.HasValue)
+                    _currentTime = duration.Value;
                 await TransitionAsync(PlaybackState.Completed).ConfigureAwait(false);
+                if (duration.HasValue)
+                    InvokeSubscribersSafely(PositionChanged, new PlaybackPositionChangedEventArgs(_currentTime, duration), nameof(PositionChanged));
             }
             else
             {

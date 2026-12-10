@@ -11,6 +11,11 @@ internal sealed class PlaybackScheduler
     private static readonly TimeSpan VideoDropTolerance = TimeSpan.FromMilliseconds(50);
 
     /// <summary>
+    /// 视频仍在解码但追赶不及时所允许的最长画面停顿。
+    /// </summary>
+    private static readonly TimeSpan MaxVideoHold = TimeSpan.FromMilliseconds(250);
+
+    /// <summary>
     /// 视频同步容差。
     /// </summary>
     private static readonly TimeSpan VideoSyncTolerance = TimeSpan.FromMilliseconds(2);
@@ -96,9 +101,9 @@ internal sealed class PlaybackScheduler
     private DateTimeOffset? _bufferingStartedAt;
 
     /// <summary>
-    /// 本轮调度是否已显示过视频帧。
+    /// 本轮最近一次允许显示视频帧的时间。
     /// </summary>
-    private bool _hasPresentedVideo;
+    private DateTimeOffset? _lastPresentedAt;
 
     /// <summary>
     /// 初始化播放调度器所需的状态和资源。
@@ -127,7 +132,7 @@ internal sealed class PlaybackScheduler
     {
         ResetPresentationClock();
         _bufferingStartedAt = null;
-        _hasPresentedVideo = false;
+        _lastPresentedAt = null;
         _presentNextFrameImmediately = true;
     }
 
@@ -137,22 +142,18 @@ internal sealed class PlaybackScheduler
     public VideoFrameSchedulingDecision ScheduleVideoFrame(TimeSpan timestamp, CancellationToken cancellationToken)
     {
         var bufferedDuration = _videoBufferedDuration();
+        var now = DateTimeOffset.UtcNow;
         if (_presentNextFrameImmediately)
         {
             _presentNextFrameImmediately = false;
-            _hasPresentedVideo = true;
+            _lastPresentedAt = now;
             return new VideoFrameSchedulingDecision(VideoFrameSchedulingAction.Present, TimeSpan.Zero, null, null, bufferedDuration, false);
         }
-        if (TimingMode == PlaybackTimingMode.RealtimeLowLatency)
+
+        var lowLatency = TimingMode == PlaybackTimingMode.RealtimeLowLatency;
+        if (!lowLatency && _lastPresentedAt is null && _videoBufferedPacketCount() > 0 && bufferedDuration > TimeSpan.Zero && bufferedDuration < _minBufferDuration && !HasRebufferTimedOut(now))
         {
-            if (_videoBufferedPacketCount() > 0 && bufferedDuration > _maxLowLatencyDelay)
-            {
-                return new VideoFrameSchedulingDecision(VideoFrameSchedulingAction.Drop, TimeSpan.Zero, null, null, bufferedDuration, true);
-            }
-        }
-        else if (!_hasPresentedVideo && _videoBufferedPacketCount() > 0 && bufferedDuration > TimeSpan.Zero && bufferedDuration < _minBufferDuration && !HasRebufferTimedOut())
-        {
-            _bufferingStartedAt ??= DateTimeOffset.UtcNow;
+            _bufferingStartedAt ??= now;
             Wait(RebufferPollInterval, cancellationToken);
             return new VideoFrameSchedulingDecision(VideoFrameSchedulingAction.Buffer, RebufferPollInterval, null, null, bufferedDuration, false);
         }
@@ -162,12 +163,13 @@ internal sealed class PlaybackScheduler
         }
 
         // 播放时钟：优先参考设备估算的音频呈现位置。
-        var audioClock = GetAudioClock();
+        var audioClock = GetAudioClock(now);
         if (audioClock is not null)
         {
             ResetPresentationClock();
             var distance = timestamp - audioClock.Value;
-            if (distance < -VideoDropTolerance)
+            var lateTolerance = lowLatency && _maxLowLatencyDelay > VideoDropTolerance ? _maxLowLatencyDelay : VideoDropTolerance;
+            if (distance < -lateTolerance && _lastPresentedAt is { } last && now - last < MaxVideoHold)
             {
                 return new VideoFrameSchedulingDecision(VideoFrameSchedulingAction.Drop, TimeSpan.Zero, distance, audioClock.Value, bufferedDuration, false);
             }
@@ -179,28 +181,33 @@ internal sealed class PlaybackScheduler
                 return new VideoFrameSchedulingDecision(VideoFrameSchedulingAction.Wait, wait, distance, audioClock.Value, bufferedDuration, false);
             }
 
-            _hasPresentedVideo = true;
+            _lastPresentedAt = now;
             return new VideoFrameSchedulingDecision(VideoFrameSchedulingAction.Present, TimeSpan.Zero, distance, audioClock.Value, bufferedDuration, false);
         }
 
-        // 播放时钟：音频时钟不可用时，按时间戳和倍速计算等待。
-        var delay = CalculatePresentationDelay(timestamp);
+        // 无音频时钟时可以按队列追赶。持续积压也要保留周期性出帧。
+        if (lowLatency && _lastPresentedAt is { } presented && now - presented < _maxLowLatencyDelay
+            && _videoBufferedPacketCount() > 1 && bufferedDuration > _maxLowLatencyDelay)
+        {
+            return new VideoFrameSchedulingDecision(VideoFrameSchedulingAction.Drop, TimeSpan.Zero, null, null, bufferedDuration, true);
+        }
+        // 音频时钟不可用时，按时间戳和倍速计算等待。
+        var delay = CalculatePresentationDelay(timestamp, now);
         if (delay > TimeSpan.Zero)
         {
             var wait = delay > RebufferPollInterval ? RebufferPollInterval : delay;
             Wait(wait, cancellationToken);
             return new VideoFrameSchedulingDecision(VideoFrameSchedulingAction.Wait, wait, null, null, bufferedDuration, false);
         }
-        _hasPresentedVideo = true;
+        _lastPresentedAt = now;
         return new VideoFrameSchedulingDecision(VideoFrameSchedulingAction.Present, delay, null, null, bufferedDuration, false);
     }
 
     /// <summary>
     /// 根据媒体时间和播放速度计算显示等待。
     /// </summary>
-    private TimeSpan CalculatePresentationDelay(TimeSpan timestamp)
+    private TimeSpan CalculatePresentationDelay(TimeSpan timestamp, DateTimeOffset now)
     {
-        var now = DateTimeOffset.UtcNow;
         var rate = PlaybackRatePolicy.Normalize(_playbackRate());
         if (rate != _clockRate && _firstMediaTimestamp is not null && _presentationStartedAt is not null)
         {
@@ -216,7 +223,7 @@ internal sealed class PlaybackScheduler
     /// <summary>
     /// 扣除设备缓冲和延迟，估算当前可听时间。
     /// </summary>
-    private TimeSpan? GetAudioClock()
+    private TimeSpan? GetAudioClock(DateTimeOffset now)
     {
         var audio = _audioClock();
         if (audio?.PresentationTime is null || !audio.IsRunning || audio.BufferedDuration <= TimeSpan.Zero)
@@ -229,7 +236,7 @@ internal sealed class PlaybackScheduler
         var deviceDelay = audio.DeviceDelay;
         if (audio.UpdatedAt == default)
             return null;
-        var elapsed = DateTimeOffset.UtcNow - audio.UpdatedAt;
+        var elapsed = now - audio.UpdatedAt;
         if (elapsed < TimeSpan.Zero)
         {
             elapsed = TimeSpan.Zero;
@@ -254,9 +261,9 @@ internal sealed class PlaybackScheduler
     /// <summary>
     /// 判断本次缓冲等待是否已达到上限。
     /// </summary>
-    private bool HasRebufferTimedOut()
+    private bool HasRebufferTimedOut(DateTimeOffset now)
     {
-        return _bufferingStartedAt is not null && DateTimeOffset.UtcNow - _bufferingStartedAt.Value >= MaxRebufferWait;
+        return _bufferingStartedAt is not null && now - _bufferingStartedAt.Value >= MaxRebufferWait;
     }
 
     /// <summary>

@@ -19,7 +19,7 @@ await player.StopAsync();
 ```
 
 `FluxEngine.Start` 是唯一的初始化入口，必须在创建播放器之前成功调用。
-`FluxEngineOptions` 配置 `FFmpegPath`、`EnableLogging` 和全局倍速范围。音频级数自动推算；媒体超时、初始倍速等参数放在 `PlaybackOptions` 中。
+`FluxEngineOptions` 配置 FFmpeg 路径、日志和全局倍速范围。应用可共用同一套初始化代码，按平台随程序部署原生库。音频级数自动推算，媒体超时、初始倍速等参数放在 `PlaybackOptions` 中。[跨平台部署](ffmpeg-deployment.md) · [日志](logging.md)
 缺少库、加载失败、ABI 不匹配或网络组件初始化失败均抛出异常，失败不会登记已启动状态。
 `CreatePlayer` 不会隐式启动或重试初始化；未启动或正在关闭时抛出 `InvalidOperationException`。
 重复启动可复用相同配置，传入不同配置会被拒绝。原生库路径只在引擎启动时配置，不属于媒体播放选项。
@@ -38,7 +38,7 @@ OpenAndPlayAsync 在打开完成及通知之后还会检查释放状态，避免
 `OpenAsync` 和 `OpenAndPlayAsync` 的字符串入口统一识别本地路径与网络地址；
 显式传入 `MediaSource` 或使用 `OpenUrlAsync` 也会经过核心校验。
 本地输入检查文件是否存在，`file:` URI 转换为本地路径；Windows 盘符和共享路径按文件处理。
-网络输入要求有效的绝对地址与主机，当前允许 `http`、`https`、`rtsp`、`rtmp`。
+网络输入要求有效的绝对地址与主机，支持 `http`、`https`、`rtsp` 和 `rtmp`。HLS 清单通过 HTTP(S) 打开。
 不支持的协议直接报错，`.m3u8` 后缀不改变协议支持范围。
 打开失败通过 `PlaybackException` 和 `Faulted` 反馈；基础输入校验在结束旧媒体之前执行。
 
@@ -56,6 +56,7 @@ OpenAndPlayAsync 在打开完成及通知之后还会检查释放状态，避免
 
 NetworkPlaybackOptions.LowLatency() 和 Compatible() 是显式参数预设；Compatible 的打开/读取超时分别为 12/8 秒，直接生效。
 LowLatencyMode 控制低延迟策略；TimingMode 控制调度方式，没有额外的 Mode 标签决定参数。
+网络 HLS、MPEG-TS 和 FLV 的流信息探测至少使用 256 KiB 和 1 秒的分析预算，以便识别音视频参数。
 创建播放器和打开媒体前会校验网络配置：打开/读取超时必须大于零，重连间隔不能为负数。
 超时和本地重试间隔不超过 int.MaxValue 毫秒；无效配置在替换旧媒体前直接抛出异常。
 
@@ -75,7 +76,6 @@ var options = new PlaybackOptions
 迁移旧配置：删除 Mode 和 NetworkPlaybackMode，改用预设或显式参数。
 原 NetworkTimeout 的需求分别填入 Network.OpenTimeout 与 Network.ReadTimeout；若需保留旧实际行为，请按旧的取较小值规则填写最终时长。
 原 ReconnectDelayMax 同时配置两种重连行为，现在分别设置 FFmpegReconnectDelayMax（秒）与 ReconnectDelay（TimeSpan）；没有旧入口转发层。
-协议、探测、Seek 和直播倍速权限规则保持原样。
 NetworkReconnectAttempts 表示每次断流最多恢复尝试次数，默认 3；一次恢复过程成功后，下一次断流重新计数，不消耗整段播放的累计预算。
 恢复成功沿用当前判定：新管线完成打开并启动；之后的运行故障作为新断流处理，不代表经过了长时间稳定性确认。
 Network.ConfiguredReconnectAttempts 是每次断流的上限；诊断不再提供累计尝试次数。
@@ -83,10 +83,11 @@ Network.ConfiguredReconnectAttempts 是每次断流的上限；诊断不再提�
 ## 播放时序
 
 `NetworkPlaybackOptions.TimingMode` 显式指定时优先生效。
-`Auto` 下，本地文件和有明确时长的网络点播使用时间戳调度；
-未知时长的网络直播根据 `LowLatencyMode` 选择低延迟或时间戳调度。
+`Auto` 下，本地文件和有明确时长的网络点播使用时间戳调度。
+HLS 直播默认按时间戳调度，其他未知时长的网络直播根据 `LowLatencyMode` 选择低延迟或时间戳调度。
 基础模式在媒体信息就绪后统一确定，解复用、视频调度和诊断使用同一结果。
 倍速时调度器仍使用时间戳节奏；时序设置不改变直播的 Seek 和倍速限制。
+起播和重同步后，首批音频会短暂等待视频首帧。已知时长的媒体自然播完时，`Player.Position` 更新为媒体总时长。
 
 ## 自定义进度 UI
 
@@ -215,7 +216,8 @@ await player.StartRecordingAsync("recording.mp4");
 await player.StopRecordingAsync();
 ```
 
-录制是数据包重封装，输出容器需支持源编码。诊断从 Recording 和 GetRecordingDiagnosticInfo 读取。
+录制采用数据包重封装，输出容器需支持源编码。诊断从 `Recording` 和 `GetRecordingDiagnosticInfo()` 读取。
+直播录制直接使用解复用器选中的音视频包，暂停预览期间继续录制。恢复预览时从源流的下一个视频关键帧接续。
 PlaybackRecordingOptions 不再提供 VideoBitrateKbps；重封装沿用源编码和码率，不进行转码。
 同一播放器显式打开媒体时会结束旧录制，包括再次打开相同地址；内部网络恢复沿用录制转移流程。
 录制收尾失败时保留失败诊断并发出 `Faulted`；打开新媒体和停止播放会在旧管线清理后抛出

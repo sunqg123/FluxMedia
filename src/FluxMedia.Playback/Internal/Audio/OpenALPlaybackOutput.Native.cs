@@ -26,7 +26,7 @@ internal sealed partial class OpenALPlaybackOutput
         internal static IntPtr AlcCreateContext(IntPtr device, IntPtr attributes) => IsMacOS ? MacOS.AlcCreateContext(device, attributes) : Linux.AlcCreateContext(device, attributes);
 
         /// <summary>
-        /// 将 OpenAL 上下文绑定到当前线程。
+        /// 切换进程当前的 OpenAL 上下文。
         /// </summary>
         internal static byte AlcMakeContextCurrent(IntPtr context) => IsMacOS ? MacOS.AlcMakeContextCurrent(context) : Linux.AlcMakeContextCurrent(context);
 

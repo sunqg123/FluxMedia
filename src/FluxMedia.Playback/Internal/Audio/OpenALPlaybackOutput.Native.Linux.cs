@@ -28,7 +28,7 @@ internal sealed partial class OpenALPlaybackOutput
             [DllImport(LibraryName, EntryPoint = "alcCreateContext")] internal static extern IntPtr AlcCreateContext(IntPtr device, IntPtr attributes);
 
             /// <summary>
-            /// 将 OpenAL 上下文绑定到当前线程。
+            /// 切换进程当前的 OpenAL 上下文。
             /// </summary>
             [DllImport(LibraryName, EntryPoint = "alcMakeContextCurrent")] internal static extern byte AlcMakeContextCurrent(IntPtr context);
 

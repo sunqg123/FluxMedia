@@ -19,7 +19,7 @@ internal static class NativeLibraryCompat
     private const int RtldGlobalLinux = 0x100;
 
     /// <summary>
-    /// 进程内按绝对路径共享的动态库句柄。
+    /// 进程内按绝对路径或系统库名共享的动态库句柄。
     /// </summary>
     private static readonly Dictionary<string, IntPtr> Handles = new(RuntimeInformation.IsOSPlatform(OSPlatform.Windows) ? StringComparer.OrdinalIgnoreCase : StringComparer.Ordinal);
 
@@ -66,6 +66,23 @@ internal static class NativeLibraryCompat
 
             // FFmpeg 的函数绑定缓存贯穿进程；每个路径只加载一次。
             Handles.Add(path, handle);
+        }
+    }
+
+    /// <summary>
+    /// 按系统搜索路径加载 Linux 原生库。
+    /// </summary>
+    internal static bool TryLoadLinuxSystemLibrary(string fileName)
+    {
+        lock (SyncRoot)
+        {
+            if (Handles.ContainsKey(fileName))
+                return true;
+            var handle = DlopenLinux(fileName, RtldNow);
+            if (handle == IntPtr.Zero)
+                return false;
+            Handles.Add(fileName, handle);
+            return true;
         }
     }
 

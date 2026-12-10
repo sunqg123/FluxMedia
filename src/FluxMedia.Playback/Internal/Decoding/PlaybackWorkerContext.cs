@@ -14,6 +14,7 @@ internal sealed class PlaybackWorkerContext
         MediaSource source,
         Guid instanceId,
         TimeSpan startPosition,
+        bool isLive,
         PlaybackTimingMode timingMode,
         Func<bool> isPaused,
         Func<double> playbackRate,
@@ -22,6 +23,7 @@ internal sealed class PlaybackWorkerContext
         Source = source ?? throw new ArgumentNullException(nameof(source));
         InstanceId = instanceId;
         StartPosition = startPosition;
+        IsLive = isLive;
         TimingMode = timingMode;
         IsPaused = isPaused ?? throw new ArgumentNullException(nameof(isPaused));
         PlaybackRate = playbackRate ?? throw new ArgumentNullException(nameof(playbackRate));
@@ -51,6 +53,11 @@ internal sealed class PlaybackWorkerContext
     {
         get;
     }
+
+    /// <summary>
+    /// 当前管线是否播放直播源。
+    /// </summary>
+    public bool IsLive { get; }
 
     /// <summary>
     /// 从已打开媒体继承的基础时序模式。

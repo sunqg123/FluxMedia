@@ -1,6 +1,6 @@
 # FluxMedia.Avalonia
 
-类库目标框架为 netstandard2.1，提供：
+类库面向 `netstandard2.1`，使用 Avalonia 11 的控件 API 构建。仓库中的 Sample 使用 Avalonia 12。
 
 - FluxPlayerView：视频显示。
 - FluxPlayerControl：视频显示、基础操作命令、控制栏显隐和内容容器。
@@ -18,3 +18,4 @@ ControlBarTemplate 的数据为 FluxMedia.Avalonia.Bindings.PlayerBinding，由�
 
 完整示例在 samples/FluxMedia.Avalonia.Sample，包含示例按钮、文件选择、录制和诊断。
 接入说明见 [控件文档](https://github.com/sunqg123/FluxMedia/blob/main/docs/avalonia-controls.md)。
+应用需随目标平台提供 FFmpeg 原生库。Linux 音频还依赖系统 OpenAL。[FFmpeg 部署说明](https://github.com/sunqg123/FluxMedia/blob/main/docs/ffmpeg-deployment.md)

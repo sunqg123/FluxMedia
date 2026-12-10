@@ -1,8 +1,27 @@
 # FFmpeg 原生库部署与版本切换
 
-当前默认托管绑定为 FFmpeg.AutoGen 9.0.1.1。NuGet 包不分发 FFmpeg 原生库。
-应用使用 `FluxEngineOptions.FFmpegPath` 或 `FLUXMEDIA_FFMPEG_ROOT` 指定共享库目录。
-源码仓库通过 Git LFS 提供 Windows x64 原生库，执行 `git lfs pull` 后可在 `FFmpeg/win-x64/native` 找到；这不改变 NuGet 包的分发范围。
+FluxMedia 1.1.12 使用 `FFmpeg.AutoGen 9.0.1.1`。NuGet 包不分发 FFmpeg 原生库，应用需要部署匹配该 ABI、操作系统和进程架构的共享库。
+
+## 业务程序发布
+
+可以为各平台分别发布业务程序，并把对应的六个共享库统一放在产物的 `FFmpeg/native` 目录。所有平台使用同一段初始化代码：
+
+```csharp
+FluxEngine.Start(new FluxEngineOptions
+{
+    FFmpegPath = Path.Combine(AppContext.BaseDirectory, "FFmpeg", "native")
+});
+```
+
+| 发布目标 | 仓库原生库来源 | 系统依赖 |
+| --- | --- | --- |
+| Windows x64 | `FFmpeg/win-x64/native/` | 使用 Windows 音频设备 |
+| Linux x64 | `FFmpeg/linux-x64/` | 音频依赖 `libopenal.so.1`，Avalonia 窗口依赖桌面系统库 |
+| Linux arm64 | `FFmpeg/linux-arm64/` | 音频依赖 `libopenal.so.1`，播放器实机验证范围见 [当前限制](known-limitations.md) |
+
+当前绑定加载 `avutil`、`swresample`、`swscale`、`avcodec`、`avformat` 和 `avfilter`。应用可从 `FFmpegLibraries.RequiredFileNames` 读取当前平台的确切文件名。播放无需 `ffmpeg` 或 `ffprobe` 命令行程序。
+
+Linux 可使用 VAAPI 的系统库和驱动启用视频硬解。默认自动模式下，VAAPI 不可用时回退到软件解码。原生库路径也可以由部署环境通过 `FLUXMEDIA_FFMPEG_ROOT` 设置。
 
 ## 目录选择规则
 
@@ -14,10 +33,7 @@
 目录内必须包含当前平台和绑定所需的完整库集合，不从多个目录拼接依赖。
 开始加载后遇到错误直接抛出异常，不切换目录。当前进程加载过原生库后，更换目录需重启进程。
 
-Sample 先检查环境变量，未找到完整库时从程序目录向父目录查找 `FFmpeg/<RID>/native`，将找到的目录显式传入核心。
-这段仓库目录查找仅用于 Sample，原生库不复制到 bin 或发布目录。
-脱离源码仓库运行时，可用 `FLUXMEDIA_FFMPEG_ROOT` 指定独立部署的库目录。核心不识别 Sample 的目录布局。
-平台和架构选择与 FFmpeg 版本适配相互独立；只放入不同版本的文件不会自动获得跨 ABI 支持。
+直接运行 Sample 工程时，Sample 先检查环境变量，再向父目录查找 `FFmpeg/<RID>/native`，最后将找到的目录传入核心。仓库里的 Linux 共享库位于 `FFmpeg/<RID>/`，源码运行时需要显式指定该目录。Windows DLL 通过 Git LFS 获取。具体命令见 [Sample 说明](../samples/FluxMedia.Avalonia.Sample/README.md)。
 
 ## 统一维护位置
 
@@ -66,7 +82,5 @@ macOS 使用 `lib{name}.{major}.dylib`。Unix 部署需要保留对应 ABI 名�
 
 ## 平台与分发
 
-Linux 音频还需要 OpenAL；macOS 使用系统 OpenAL Framework，相关平台仍需实机验证。
-
 原生库的 LGPL/GPL 与编解码配置由应用分发方选择，
-见 `THIRD-PARTY-NOTICES.txt` 和 `licenses/`。
+见 [第三方依赖说明](../THIRD-PARTY-NOTICES.txt) 和 [许可证目录](../licenses/)。

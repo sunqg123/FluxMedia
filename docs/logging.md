@@ -25,6 +25,8 @@ FluxEngine.Start(new FluxEngineOptions
 不需要另行复制 DLL。其他平台可关闭日志使用播放核心；开启日志时若平台不受支持，
 `Start` 会因日志初始化失败抛出异常。
 
+Sample 在 Linux 将播放错误和诊断快照写到终端。运行 Sample 可用 `./FluxMedia.Avalonia.Sample 2>&1 | tee fluxmedia-playback.log` 保留输出。
+
 ## 记录范围
 
 - 引擎启动、关闭、FFmpeg 就绪和媒体打开。

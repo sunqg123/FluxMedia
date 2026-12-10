@@ -13,6 +13,7 @@
 Avalonia 控制栏将进度条与 `PlayerBinding.PositionSeconds` 双向绑定，由绑定赋值提交拖动目标，
 并通过绑定对象读取核心 CanSeek 控制是否可调整。适配器由 FluxPlayerControl 管理，可通过 Presentation 访问。
 拖动预览保存在绑定对象中，Player.Position 与 PositionChanged 继续报告核心位置。
+媒体自然播完时，已知总时长的进度会到达滑块终点。不足一秒的媒体同样按实际时长设置滑块范围。
 
 自定义 UI 应区分程序回写和交互赋值，避免播放进度刷新产生新的 Seek。
 也可以调用 `SeekAsync` 或 `SeekByAsync`，两者都经过核心权限检查。
@@ -22,7 +23,7 @@ Avalonia 控制栏将进度条与 `PlayerBinding.PositionSeconds` 双向绑定�
 
 核心使用类型化执行路径决定原地定位、重建或首帧恢复，不读取诊断字符串。
 自适应合并保留正常控制需要的定位耗时、首帧等待时间、合并数量和整体耗时。
-首帧仍由 PlaybackSeekFrame 与帧代次确认，移除诊断不会改变首帧等待与恢复逻辑。
+首帧由 `PlaybackSeekFrame` 与帧代次确认。每轮以 1.5 秒观察预滚进展，解码仍有进展时继续等待该代首帧，单次尝试最多等待 6 秒。原地定位等待超时后会尝试重建管线。
 
 诊断仅投影当前仍存在的执行状态和首帧任务，不保留 SeekTrace 环形队列、历史阶段日志或首帧历史。
 无法读取的字段为 null；核心首帧回调不代表 Avalonia 已提交合成，更不代表屏幕呈现。

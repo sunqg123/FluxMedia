@@ -49,7 +49,7 @@ internal sealed partial class FFmpegSharedDemuxer
     }
 
     /// <summary>
-    /// 将已消费的播放数据包交给录制器。
+    /// 将选定的媒体数据包交给录制器，空闲时缓存本地文件预滚包。
     /// </summary>
     public unsafe void WriteRecordingPacket(nint packet)
     {

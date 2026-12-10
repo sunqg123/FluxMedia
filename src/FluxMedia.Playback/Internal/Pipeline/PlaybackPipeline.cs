@@ -102,7 +102,7 @@ internal sealed partial class PlaybackPipeline : IAsyncDisposable
         RateGeneration = rates.BindPipeline(callbacks.Resync().Version);
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(operationToken);
         _frames = new PlaybackFramePump(output, callbacks.PublishFrame);
-        Demuxer = new FFmpegSharedDemuxer(source, options, instanceId, position, deferPacketReading: true);
+        Demuxer = new FFmpegSharedDemuxer(source, options, instanceId, position, callbacks.IsPaused, deferPacketReading: true);
     }
     /// <summary>
     /// 当前管线的包分发及录制入口。
@@ -169,12 +169,13 @@ internal sealed partial class PlaybackPipeline : IAsyncDisposable
             source: _source,
             instanceId: _instanceId,
             startPosition: _startPosition,
+            isLive: Demuxer.IsLive,
             timingMode: Demuxer.TimingMode,
             isPaused: _callbacks.IsPaused,
             playbackRate: _callbacks.PlaybackRate,
             resync: _callbacks.Resync);
         Func<long> packetGeneration = () => Demuxer.PacketGeneration;
-        FFmpegPacketConsumer packetConsumed = packet => Demuxer.WriteRecordingPacket(packet);
+        FFmpegPacketConsumer? packetConsumed = Demuxer.IsLive ? null : Demuxer.WriteRecordingPacket;
 
         if (Demuxer.AudioStream is not null)
         {

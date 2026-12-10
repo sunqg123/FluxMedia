@@ -39,6 +39,16 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
     private readonly MediaSource _source;
 
     /// <summary>
+    /// 读取预览是否暂停，直播录制继续拉流。
+    /// </summary>
+    private readonly Func<bool> _isPreviewPaused;
+
+    /// <summary>
+    /// 恢复预览后由读包线程重新选择直播关键帧。
+    /// </summary>
+    private int _resetLivePreview;
+
+    /// <summary>
     /// 配置。
     /// </summary>
     private readonly PlaybackOptions _options;
@@ -111,9 +121,10 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
     /// <summary>
     /// 初始化 FFmpeg 共享解复用器所需的状态和资源。
     /// </summary>
-    public FFmpegSharedDemuxer(MediaSource source, PlaybackOptions options, Guid instanceId, TimeSpan startPosition, int videoQueueCapacity = 4, int audioQueueCapacity = 24, bool deferPacketReading = false)
+    public FFmpegSharedDemuxer(MediaSource source, PlaybackOptions options, Guid instanceId, TimeSpan startPosition, Func<bool> isPreviewPaused, int videoQueueCapacity = 4, int audioQueueCapacity = 24, bool deferPacketReading = false)
     {
         _source = source;
+        _isPreviewPaused = isPreviewPaused;
         _options = options;
         _instanceId = instanceId;
         _startPosition = startPosition;
@@ -200,6 +211,20 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
     /// 原生读取任务是否已失败，用于判断网络恢复。
     /// </summary>
     public bool HasFailed => Volatile.Read(ref _failure) is not null;
+
+    /// <summary>
+    /// 当前媒体是否为直播源。
+    /// </summary>
+    public bool IsLive { get; private set; }
+
+    /// <summary>
+    /// 恢复预览时废弃暂停前的包，不改变录制的输入时间线。
+    /// </summary>
+    public void ResetLivePreview()
+    {
+        Interlocked.Increment(ref _packetGeneration);
+        Volatile.Write(ref _resetLivePreview, 1);
+    }
 
     /// <summary>
     /// 在通知下游失败前保存读取异常，供重连判断。
@@ -397,6 +422,10 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
             var openResult = ffmpeg.avformat_open_input(&formatContext, _source.Uri, null, &dictionary);
             FFmpegErrorHelper.ThrowIfError(openResult, "avformat_open_input");
 
+            var segmentedInput = _source.Kind == MediaSourceKind.NetworkStream
+                && formatContext->iformat == ffmpeg.av_find_input_format("hls");
+            if (_source.Kind == MediaSourceKind.NetworkStream)
+                ConfigureNetworkStreamProbe(formatContext, segmentedInput);
             interrupt.ResetDeadline();
             var streamInfoResult = ffmpeg.avformat_find_stream_info(formatContext, null);
             FFmpegErrorHelper.ThrowIfError(streamInfoResult, "avformat_find_stream_info");
@@ -404,9 +433,10 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
             VideoStream = FindStream(formatContext, AVMediaType.AVMEDIA_TYPE_VIDEO);
             AudioStream = FindStream(formatContext, AVMediaType.AVMEDIA_TYPE_AUDIO);
             MediaInfo = FFmpegMediaInfoReader.BuildMediaInfo(formatContext);
-            var timingMode = PlaybackTimingPolicy.Resolve(_source, _options, MediaInfo.Duration);
+            var timingMode = PlaybackTimingPolicy.Resolve(_source, _options, MediaInfo.Duration, segmentedInput);
             TimingMode = timingMode;
-            _dropPacketsForLowLatency = PlaybackTimingPolicy.IsLiveNetworkSource(_source, MediaInfo.Duration) && _options.Network.LowLatencyMode && timingMode == PlaybackTimingMode.RealtimeLowLatency;
+            IsLive = PlaybackTimingPolicy.IsLiveNetworkSource(_source, MediaInfo.Duration);
+            _dropPacketsForLowLatency = IsLive && !segmentedInput && _options.Network.LowLatencyMode && timingMode == PlaybackTimingMode.RealtimeLowLatency;
             if (VideoStream is not null)
             {
                 _videoPackets.ConfigureTiming(VideoStream.TimeBase, EstimateVideoPacketDuration(VideoStream), VideoStream.StartTime);
@@ -438,6 +468,7 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
             }
             Func<bool> seekPending = () => !_seekRequests.IsEmpty;
             var interleavedFile = _source.Kind == MediaSourceKind.File && VideoStream is not null && AudioStream is not null;
+            var waitForLiveKeyFrame = false;
             while (!_disposed && !cancellationToken.IsCancellationRequested)
             {
                 while (_seekRequests.TryDequeue(out var seek))
@@ -495,7 +526,7 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
                         throw new TimeoutException($"FFmpeg shared demux read timed out: {_source.Uri}");
                     }
 
-                    if (read == ffmpeg.AVERROR_EOF && !PlaybackTimingPolicy.IsLiveNetworkSource(_source, MediaInfo.Duration))
+                    if (read == ffmpeg.AVERROR_EOF && !IsLive)
                     {
                         break;
                     }
@@ -505,6 +536,8 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
 
                 try
                 {
+                    if (IsLive && !HandleLivePacket(packet, ref waitForLiveKeyFrame))
+                        continue;
                     if (VideoStream is not null && packet->stream_index == VideoStream.StreamIndex)
                     {
                         RoutePacketWithBackpressure(_videoPackets, interleavedFile ? _audioPackets : null,
@@ -559,6 +592,29 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
     }
 
     /// <summary>
+    /// 将直播包交给录制，独立决定预览是否消费该包。
+    /// </summary>
+    private bool HandleLivePacket(AVPacket* packet, ref bool waitForKeyFrame)
+    {
+        if (packet->stream_index == VideoStream?.StreamIndex || packet->stream_index == AudioStream?.StreamIndex)
+            WriteRecordingPacket((nint)packet);
+        if (_isPreviewPaused())
+            return false;
+        if (Volatile.Read(ref _resetLivePreview) != 0 && Interlocked.Exchange(ref _resetLivePreview, 0) != 0)
+        {
+            _videoPackets.Clear();
+            _audioPackets.Clear();
+            waitForKeyFrame = VideoStream is not null;
+        }
+        if (!waitForKeyFrame)
+            return true;
+        if (packet->stream_index != VideoStream?.StreamIndex || (packet->flags & ffmpeg.AV_PKT_FLAG_KEY) == 0)
+            return false;
+        waitForKeyFrame = false;
+        return true;
+    }
+
+    /// <summary>
     /// 在任何原生定位之前校验点播权限。
     /// </summary>
     private void EnsureSeekable()
@@ -576,10 +632,28 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
     {
         EnsureSeekable();
         var seekTarget = (long)(target.TotalSeconds * ffmpeg.AV_TIME_BASE);
+        // 公共进度从零开始，原生定位使用容器的时间戳。
+        if (formatContext->start_time > 0)
+            seekTarget += formatContext->start_time;
         var result = ffmpeg.av_seek_frame(formatContext, -1, seekTarget, ffmpeg.AVSEEK_FLAG_BACKWARD);
 
         FFmpegErrorHelper.ThrowIfError(result, "av_seek_frame");
         Interlocked.Increment(ref _packetGeneration);
+    }
+
+    /// <summary>
+    /// 为依赖媒体包确认编解码参数的网络容器留出探测空间。
+    /// </summary>
+    private static void ConfigureNetworkStreamProbe(AVFormatContext* formatContext, bool segmentedInput)
+    {
+        if (!segmentedInput
+            && formatContext->iformat != ffmpeg.av_find_input_format("mpegts")
+            && formatContext->iformat != ffmpeg.av_find_input_format("flv"))
+            return;
+
+        var compatible = NetworkPlaybackOptions.Compatible();
+        formatContext->probesize = Math.Max(formatContext->probesize, compatible.ProbeSize);
+        formatContext->max_analyze_duration = Math.Max(formatContext->max_analyze_duration, compatible.AnalyzeDuration.Ticks / 10);
     }
 
     /// <summary>
@@ -599,7 +673,7 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
             var canReadAhead = !queue.HasReachedReadAheadTarget || (otherQueue is not null && !otherQueue.HasReachedReadAheadTarget);
             if (canReadAhead && queue.TryWriteOrderedWithoutDrop(packet))
                 return true;
-            if (!_seekRequests.IsEmpty)
+            if (!_seekRequests.IsEmpty || (IsLive && (_isPreviewPaused() || Volatile.Read(ref _resetLivePreview) != 0)))
             {
                 packet.Dispose();
                 return false;

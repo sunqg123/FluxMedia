@@ -57,11 +57,7 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
     /// <summary>
     /// 绑定视频解码的上下文、输入、配置和回调。
     /// </summary>
-    public FFmpegPacketVideoPlaybackWorker(
-        PlaybackWorkerContext context,
-        FFmpegPacketInput input,
-        PlaybackOptions options,
-        VideoPlaybackWorkerCallbacks callbacks)
+    public FFmpegPacketVideoPlaybackWorker(PlaybackWorkerContext context, FFmpegPacketInput input, PlaybackOptions options, VideoPlaybackWorkerCallbacks callbacks)
     {
         _context = context ?? throw new ArgumentNullException(nameof(context));
         _input = input ?? throw new ArgumentNullException(nameof(input));
@@ -172,9 +168,7 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
                     }
 
                     if (_disposed || cancellationToken.IsCancellationRequested)
-                    {
                         break;
-                    }
 
                     if (wasPaused)
                     {
@@ -217,6 +211,7 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
                         if (firstFrame)
                         {
                             firstFrame = false;
+                            _input.Stream.SetDecodedVideoDimensions(frame->width, frame->height);
                             FluxEngine.Logger.Info(nameof(FFmpegPacketVideoPlaybackWorker),
                                 $"SessionId={_context.InstanceId} Event=VideoFirstFrameDecoded Format={(AVPixelFormat)frame->format} Size={frame->width}x{frame->height}");
                         }
@@ -224,6 +219,7 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
                         lastTimestamp = timestamp;
                         if (ShouldDropPrerollFrame(timestamp, ref prerollDropUntil))
                         {
+                            _frameEpoch?.AdvancePreroll();
                             sequence++;
                             ffmpeg.av_frame_unref(frame);
                             continue;
@@ -308,6 +304,7 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
         }
         finally
         {
+            _frameEpoch?.MarkVideoReady();
             var cleanupFailure = ReleaseDecoderResources(codecContext, frame, softwareFrame, swsContext, d3d11Hardware, vaapiHardware);
             if (cleanupFailure is not null)
             {
@@ -438,6 +435,8 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
             frameToPublish!.BindEpoch(_frameEpoch, _producerEpoch);
             _callbacks.FrameReady(frameToPublish);
             frameToPublish = null;
+            if (_frameEpoch is { IsVideoReady: false } epoch)
+                epoch.MarkVideoReady();
         }
         finally
         {

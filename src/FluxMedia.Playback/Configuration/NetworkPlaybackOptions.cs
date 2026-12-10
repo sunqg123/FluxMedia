@@ -56,7 +56,7 @@ public sealed record NetworkPlaybackOptions
     public bool LowLatencyMode { get; init; } = true;
 
     /// <summary>
-    /// 最大网络帧延迟。
+    /// 低延迟播放容许的视频落后时间，无音频时也用于限制视频积压。
     /// </summary>
     public TimeSpan MaxNetworkFrameDelay { get; init; } = TimeSpan.FromMilliseconds(60);
 
