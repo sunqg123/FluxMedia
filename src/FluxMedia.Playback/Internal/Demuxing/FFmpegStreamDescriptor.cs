@@ -44,8 +44,16 @@ internal sealed unsafe class FFmpegStreamDescriptor : IDisposable
             throw new InvalidOperationException("FFmpeg codec parameters allocation failed.");
         }
 
-        FFmpegErrorHelper.ThrowIfError(
-            ffmpeg.avcodec_parameters_copy(_codecParameters, sourceCodecParameters), "avcodec_parameters_copy");
+        try
+        {
+            FFmpegErrorHelper.ThrowIfError(
+                ffmpeg.avcodec_parameters_copy(_codecParameters, sourceCodecParameters), "avcodec_parameters_copy");
+        }
+        catch
+        {
+            Dispose();
+            throw;
+        }
     }
 
     /// <summary>

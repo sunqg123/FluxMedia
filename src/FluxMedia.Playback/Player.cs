@@ -41,8 +41,10 @@ public sealed partial class Player : IAsyncDisposable
     internal Player(PlaybackSession session)
     {
         _session = session;
+        _session.NeedsVideoFrame = NeedsVideoFrame;
         _session.StateChanged += OnSessionStateChanged;
         _session.Faulted += OnSessionFaulted;
+        _session.NeedsProgress = () => _positionChanged is not null;
         _session.PositionChanged += OnSessionPositionChanged;
         _session.PlaybackRateChanged += OnSessionPlaybackRateChanged;
         _session.RecordingChanged += OnSessionRecordingChanged;
@@ -157,7 +159,13 @@ public sealed partial class Player : IAsyncDisposable
     /// <summary>
     /// 播放位置变化时发出的通知。
     /// </summary>
-    public event EventHandler<PlaybackPositionChangedEventArgs>? PositionChanged;
+    public event EventHandler<PlaybackPositionChangedEventArgs>? PositionChanged
+    {
+        add { _positionChanged += value; _session.UpdateProgressSubscription(); }
+        remove { _positionChanged -= value; _session.UpdateProgressSubscription(); }
+    }
+
+    private event EventHandler<PlaybackPositionChangedEventArgs>? _positionChanged;
 
     /// <summary>
     /// 新视频帧可供显示时发出的通知。
@@ -456,17 +464,63 @@ public sealed partial class Player : IAsyncDisposable
     /// <summary>
     /// 将底层视频帧通知转发给显示端。
     /// </summary>
-    private void OnSessionVideoFrameReady(object? sender, PlaybackVideoFrameEventArgs args) => NotifySubscribers(VideoFrameReady, args, nameof(VideoFrameReady));
+    private void OnSessionVideoFrameReady(object? sender, PlaybackVideoFrameEventArgs args)
+    {
+        NotifySubscribers(_displayFrames, args, nameof(VideoFrameReady));
+        NotifySubscribers(VideoFrameReady, args, nameof(VideoFrameReady));
+    }
+
+    // 只在挂载/卸载时复制需求快照，热路径不分配集合，也不在锁内调用显示端。
+    private readonly object _displaySync = new();
+    private EventHandler<PlaybackVideoFrameEventArgs>? _displayFrames;
+    private Func<bool>[] _displayDemand = Array.Empty<Func<bool>>();
+
+    internal void SubscribeDisplay(EventHandler<PlaybackVideoFrameEventArgs> handler, Func<bool> needsFrame)
+    {
+        lock (_displaySync)
+        {
+            _displayFrames += handler;
+            Volatile.Write(ref _displayDemand, _displayDemand.Append(needsFrame).ToArray());
+        }
+    }
+
+    internal void UnsubscribeDisplay(EventHandler<PlaybackVideoFrameEventArgs> handler, Func<bool> needsFrame)
+    {
+        lock (_displaySync)
+        {
+            _displayFrames -= handler;
+            var index = Array.LastIndexOf(_displayDemand, needsFrame);
+            if (index >= 0)
+                Volatile.Write(ref _displayDemand, _displayDemand.Where((_, i) => i != index).ToArray());
+        }
+    }
+
+    internal bool NeedsVideoFrame()
+    {
+        if (VideoFrameReady is not null) return true;
+        foreach (var demand in Volatile.Read(ref _displayDemand))
+            if (demand()) return true;
+        return false;
+    }
 
     /// <summary>
     /// 在核心触发线程转发媒体进度。
     /// </summary>
-    private void OnSessionPositionChanged(object? sender, PlaybackPositionChangedEventArgs args) => NotifySubscribers(PositionChanged, args, nameof(PositionChanged));
+    private void OnSessionPositionChanged(object? sender, PlaybackPositionChangedEventArgs args) => NotifySubscribers(_positionChanged, args, nameof(PositionChanged));
 
     /// <summary>
     /// 通知实际状态变化，释放开始时也通知观察者。
     /// </summary>
     private void NotifyPlaybackChanged() => NotifySubscribers(PlaybackChanged, EventArgs.Empty, nameof(PlaybackChanged), allowDisposed: true);
+
+    // 只标记当前同步回调栈，不随异步任务或复用线程传播。
+    [ThreadStatic] private static int _callbackDepth;
+
+    internal static void CheckSynchronousEngineCall(string alternative)
+    {
+        if (_callbackDepth != 0)
+            throw new InvalidOperationException($"播放器回调不能同步等待引擎退出，请使用 await FluxEngine.{alternative}()。");
+    }
 
     /// <summary>
     /// 隔离每个订阅者的异常，避免影响其它显示端或通知。
@@ -477,6 +531,7 @@ public sealed partial class Player : IAsyncDisposable
             return;
         foreach (EventHandler<TEvent> handler in handlers.GetInvocationList())
         {
+            _callbackDepth++;
             try
             {
                 handler(this, value);
@@ -486,6 +541,7 @@ public sealed partial class Player : IAsyncDisposable
                 FluxEngine.Logger.Write(LogLevel.Warning, nameof(Player),
                     $"SessionId={InstanceId} Event=SubscriberFailed Notification={eventName}", exception);
             }
+            finally { _callbackDepth--; }
         }
     }
 

@@ -4,89 +4,99 @@ using System.Threading.Channels;
 
 namespace FluxMedia.Playback.Internal;
 
-/// <summary>
-/// 分发公开帧租约，不管理解码线程。
-/// </summary>
+/// <summary>每个枚举器独立持有一份最新帧租约。慢读者只覆盖自己的积压帧。</summary>
 internal sealed class PlaybackVideoFrameHub
 {
-    /// <summary>
-    /// 保护公开输出通道的切换。
-    /// </summary>
     private readonly object _sync = new();
-    /// <summary>
-    /// 当前公开帧输出通道。
-    /// </summary>
-    private Channel<VideoFrameLease>? _output;
-    /// <summary>
-    /// 发布帧租约；原始帧仍由帧泵负责释放。
-    /// </summary>
-    public async ValueTask PublishAsync(VideoFrame frame, Func<VideoFrame, ValueTask> publish)
+    private readonly List<Channel<VideoFrameLease>> _readers = new();
+    private int _readerCount;
+    private bool _ended;
+
+    internal bool HasReaders => Volatile.Read(ref _readerCount) != 0;
+
+    public void Publish(VideoFrame frame, Action<VideoFrame> publish)
     {
         lock (_sync)
         {
-            if (!frame.IsCurrent)
+            if (_ended || !frame.IsCurrent) return;
+            foreach (var output in _readers)
             {
-                return;
-            }
-            if (_output is not null)
-            {
-                while (_output.Reader.TryRead(out var previous))
-                    previous.Dispose();
+                Drain(output);
                 var lease = frame.Retain();
-                if (!_output.Writer.TryWrite(lease))
-                    lease.Dispose();
+                if (!output.Writer.TryWrite(lease)) lease.Dispose();
             }
         }
-        if (frame.IsCurrent)
-            await publish(frame).ConfigureAwait(false);
+        if (frame.IsCurrent) publish(frame);
     }
-    /// <summary>
-    /// 释放公开队列中尚未消费的帧。
-    /// </summary>
+
+    private static void Drain(Channel<VideoFrameLease> output)
+    {
+        while (output.Reader.TryRead(out var previous)) previous.Dispose();
+    }
+
     public void ClearPublicOutput()
     {
         lock (_sync)
-            if (_output is not null)
-                while (_output.Reader.TryRead(out var lease))
-                    lease.Dispose();
+            foreach (var reader in _readers) Drain(reader);
     }
-    /// <summary>
-    /// 关闭旧输出，下次读取创建新的通道。
-    /// </summary>
-    public void ResetPublicOutput()
+
+    // 新媒体、重播或片尾重新定位。正常播放中的 Seek 保留原有订阅。
+    public void BeginOutput()
+    {
+        lock (_sync) _ended = false;
+    }
+
+    // 自然结束时允许读者消费最后一帧，停止和失败则直接丢弃。
+    public void ResetPublicOutput(bool drainLast = false)
     {
         lock (_sync)
         {
-            _output?.Writer.TryComplete();
-            ClearPublicOutput();
-            _output = null;
+            _ended = true;
+            foreach (var reader in _readers)
+            {
+                reader.Writer.TryComplete();
+                if (!drainLast) Drain(reader);
+            }
+            _readers.Clear();
+            Volatile.Write(ref _readerCount, 0);
         }
     }
-    /// <summary>
-    /// 顺序读取最新帧，跨迭代使用需保留租约。
-    /// </summary>
-    public async IAsyncEnumerable<VideoFrame> ReadVideoFramesAsync([EnumeratorCancellation] CancellationToken cancellationToken = default)
+
+    public async IAsyncEnumerable<VideoFrame> ReadVideoFramesAsync(
+        [EnumeratorCancellation] CancellationToken cancellationToken = default)
     {
+        cancellationToken.ThrowIfCancellationRequested();
         Channel<VideoFrameLease> output;
         lock (_sync)
-            output = _output ??= Channel.CreateBounded<VideoFrameLease>(new BoundedChannelOptions(1)
-            {
-                FullMode = BoundedChannelFullMode.Wait,
-                SingleReader = false,
-                SingleWriter = false
-            });
-        await foreach (var lease in output.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
         {
-            try
+            if (_ended) yield break;
+            output = Channel.CreateBounded<VideoFrameLease>(new BoundedChannelOptions(1)
             {
-                if (lease.Frame.IsCurrent)
-                {
-                    yield return lease.Frame;
-                }
+                // 写端也会移走尚未被消费的旧帧。
+                SingleReader = false,
+                SingleWriter = true,
+                FullMode = BoundedChannelFullMode.Wait
+            });
+            _readers.Add(output);
+            Volatile.Write(ref _readerCount, _readers.Count);
+        }
+
+        try
+        {
+            await foreach (var lease in output.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            {
+                using (lease)
+                    if (lease.Frame.IsCurrent) yield return lease.Frame;
             }
-            finally
+        }
+        finally
+        {
+            lock (_sync)
             {
-                lease.Dispose();
+                _readers.Remove(output);
+                Volatile.Write(ref _readerCount, _readers.Count);
+                output.Writer.TryComplete();
+                Drain(output);
             }
         }
     }

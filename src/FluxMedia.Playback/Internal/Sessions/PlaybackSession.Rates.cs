@@ -66,7 +66,12 @@ internal sealed partial class PlaybackSession
     /// <summary>
     /// 通知 Player 读取已提交值或刷新被作废的界面选择。
     /// </summary>
-    private void OnPlaybackRateChanged() => PlaybackRateChanged?.Invoke();
+    private void OnPlaybackRateChanged()
+    {
+        _transport.ApplyRate(PlaybackRate);
+        Demuxer?.NotifyControlChanged();
+        PlaybackRateChanged?.Invoke();
+    }
 
     /// <summary>
     /// 看门狗立即取消对应管线，工作线程退出后才释放原生对象。

@@ -1,5 +1,4 @@
 using FluxMedia.Core.Models;
-using System.Buffers;
 
 namespace FluxMedia.Playback.Internal;
 
@@ -12,6 +11,7 @@ internal sealed class PooledVideoFrameMemoryOwner : IVideoFrameMemoryOwner
     /// 当前持有的像素或音频缓冲区。
     /// </summary>
     private byte[]? _buffer;
+    private readonly int _generation;
 
     /// <summary>
     /// 底层资源当前持有的引用数。
@@ -21,14 +21,11 @@ internal sealed class PooledVideoFrameMemoryOwner : IVideoFrameMemoryOwner
     /// <summary>
     /// 初始化池化视频帧内存资源所有者所需的状态和资源。
     /// </summary>
-    public PooledVideoFrameMemoryOwner(int minimumLength)
+    internal PooledVideoFrameMemoryOwner(byte[] buffer, int length, int generation)
     {
-        if (minimumLength <= 0)
-        {
-            throw new ArgumentOutOfRangeException(nameof(minimumLength));
-        }
-        _buffer = ArrayPool<byte>.Shared.Rent(minimumLength);
-        Length = minimumLength;
+        _buffer = buffer;
+        _generation = generation;
+        Length = length;
     }
 
     /// <summary>
@@ -76,7 +73,7 @@ internal sealed class PooledVideoFrameMemoryOwner : IVideoFrameMemoryOwner
         var buffer = Interlocked.Exchange(ref _buffer, null);
         if (buffer is not null)
         {
-            ArrayPool<byte>.Shared.Return(buffer);
+            VideoFramePool.Return(buffer, _generation);
         }
     }
 }

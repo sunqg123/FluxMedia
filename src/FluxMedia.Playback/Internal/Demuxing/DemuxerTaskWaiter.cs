@@ -11,7 +11,7 @@ internal static class DemuxerTaskWaiter
     public static async Task WaitAsync(Task task, CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
-        var cancellation = new TaskCompletionSource<bool>();
+        var cancellation = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
         using var registration = cancellationToken.Register(static state => ((TaskCompletionSource<bool>)state!).TrySetCanceled(), cancellation);
         var completed = await Task.WhenAny(task, cancellation.Task).ConfigureAwait(false);
         await completed.ConfigureAwait(false);

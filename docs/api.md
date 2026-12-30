@@ -87,9 +87,28 @@ Network.ConfiguredReconnectAttempts 是每次断流的上限；诊断不再提�
 HLS 直播默认按时间戳调度，其他未知时长的网络直播根据 `LowLatencyMode` 选择低延迟或时间戳调度。
 基础模式在媒体信息就绪后统一确定，解复用、视频调度和诊断使用同一结果。
 倍速时调度器仍使用时间戳节奏；时序设置不改变直播的 Seek 和倍速限制。
-起播和重同步后，首批音频会短暂等待视频首帧。已知时长的媒体自然播完时，`Player.Position` 更新为媒体总时长。
+起播和重同步后，首批音频会短暂等待视频首帧。`Player.Position` 和 `PositionChanged` 报告公共时钟进度。片头只有音频或片尾只剩音频时进度也会更新。普通定位保留请求的媒体时间，按帧定位停在所选帧的 PTS。已知时长的媒体自然播完时位置为媒体总时长。要读取视频和音频各自的进展，请查询 `VideoCurrentTime` 和 `AudioCurrentTime`。`TimelineVersion` 区分同一播放器的不同时间线。`AudioSampledAt` 为音频位置的采样时刻，当前代尚无有效采样时它与 `AudioCurrentTime` 都为空。
+
+## 本地逐帧分析
+
+`Player.CanStepFrames` 表示当前可以尝试建立帧索引。详见[按帧定位与时间轴](seek-preview.md)。
+逐帧命令成功后保持暂停，调用 `ResumeAsync` 从当前位置继续。
+
+```csharp
+await player.OpenAsync(path);
+var result = await player.SeekFrameAsync(50); // 零基第 50 号帧
+if (result.IsSuccess)
+{
+    Console.WriteLine($"{player.CurrentFrameIndex}/{player.TotalFrames} · {player.Position}");
+    await player.NextFrameAsync();
+    await player.PreviousFrameAsync();
+    await player.SeekExactAsync(TimeSpan.FromMilliseconds(505));
+}
+```
 
 ## 自定义进度 UI
+
+停止后进度归零，`CanSeek` 和 `CanStepFrames` 关闭。再次播放时，本地文件从头开始，直播重新接入当前流。暂停不会将已停止或已结束的播放器切换到暂停态。
 
 `Player.CanSeek` 为只读能力，`Player.IsLive` 为内容判断。
 Avalonia 控制栏通过 `PlayerBinding.PositionSeconds` 提交点播拖动目标，无需等到松开。
@@ -155,7 +174,7 @@ if (player.CanChangeSpeed)
 候选图构建失败时保留旧链，当前帧继续处理，失败通过操作结果或换速诊断报告，不触发播放器故障。
 取得提交资格后才排旧链尾音并换图；提交中不接受普通超时或取消，提交失败按管线故障处理。
 设备缓冲按各自倍速映射回媒体时间，因此 Applied 不表示设备已经播完旧倍速缓冲。
-视频跟随实际音频时钟；无可用音频设备时按媒体时间戳调度，慢放等待期间持续检查倍速和暂停。
+音频和视频读取同一个单调媒体时钟。暂停冻结时钟，恢复和倍速切换保持时间连续。视频按时间戳调度，音频根据设备排队时长和延迟估算调整采样。
 直播与未知时长媒体由核心拒绝变速，返回 `PlaybackRateNotSupported`，时序模式不能绕过权限。
 打开新媒体按 `PlaybackOptions.InitialPlaybackRate` 初始化，直播固定为 1 倍速。
 初始速度为非法数值、超出范围或超出预算时，记录包含原值、上下限和实际采用值 1 的警告并回退 1 倍，打开照常进行。
@@ -182,11 +201,14 @@ if (player.CanChangeSpeed)
 Player 不捕获 SynchronizationContext，不实现 INotifyPropertyChanged，也不拼接显示时间文本。
 `Diagnostics` 与 `Internal` 同级，集中存放诊断模型和按需读取代码；公开诊断类型的命名空间保持不变。
 GetDiagnosticInfo 只投影现有播放事实，不订阅播放事件、不轮询健康、不记录阶段耗时，也不影响播放决策。
-音频同步直接使用 AudioClockSnapshot；Seek 与录制分别使用自己的执行状态和操作结果。
+AudioClockSnapshot 只报告估算的设备播放位置。Seek 与录制分别保留自己的执行状态和操作结果。
 没有数据来源的计数、阶段耗时、轨迹和硬解执行详情字段已删除，不保留空字段或兼容转发。
 查询前后校验既有管线、媒体、配置和操作身份；打开/停止期间或两次读取仍不稳定时，GetDiagnosticInfo、GetRecordingDiagnosticInfo 和 Player.Recording 返回 null。
 成功快照的 State、IsSpeedChangePending 与其他数据一起读取；保留的可空成员表示当前不可用，详见 [诊断边界](diagnostics.md)。
 StateChanged、PositionChanged、Faulted 和 PlaybackChanged 在触发线程通知，调用方负责自己的线程派发，事件处理应及时返回。
+
+播放器事件内请使用异步停止或关闭，并让回调及时返回。直接调用同步的 `FluxEngine.Stop()` 或 `FluxEngine.Shutdown()` 会在启动操作前抛出 `InvalidOperationException`，以免等待当前回调自身退出。不要在回调内对异步停止、关闭或释放调用 `Wait()`、`.Result` 或 `GetAwaiter().GetResult()`。订阅者未处理的异常会按原有事件规则记录并隔离。
+
 PlaybackChanged 表示媒体、控制值、倍速请求或释放状态变化；读取 Player 的只读属性可得到当前值。
 Avalonia 的 PlayerBinding 合并这些通知并派发到 UI 线程，处理拖动预览、双向赋值和失败回读。
 1.1.5 将绑定职责移出核心，包含公开成员删除、属性改为只读及事件线程约定调整，升级时需要同步迁移。
@@ -205,7 +227,9 @@ player.VideoFrameReady += (_, args) =>
 };
 ```
 
-`ReadVideoFramesAsync` 支持异步消费。跨迭代保存也需要租约，异步处理后显示前再次检查 IsCurrent。
+每个 `ReadVideoFramesAsync` 枚举器都有独立的最新帧队列。慢读者可能跳帧，不会从其他读者的队列中取走画面。跨迭代保存时调用 `Retain()`，异步处理后显示前再次检查 `IsCurrent`。在自然片尾可以读完最后一帧，随后枚举结束。停止、失败、切源或定位到媒体总时长时结束旧枚举，重播请重新枚举。普通定位保留枚举器并丢弃旧代积压帧。
+
+定位完成表示内核已接受目标画面。事件回调和屏幕提交可能还没有完成。需要逐帧展示时，用 `LastSeek` 的时间线编号、序号与实际时间等待控件确认，示例见 [逐帧浏览](seek-preview.md)。
 TimelineId 可关联同一次时间线的出帧与呈现日志。两个 Avalonia 控件的 `Player` 属性均可直接绑定 Player。
 操作区模板及集合绑定见 [Avalonia 控件](avalonia-controls.md)。
 
@@ -245,6 +269,6 @@ StopAsync 的取消令牌仅在接受停止前生效；一旦开始取消播放�
 管线清理失败时，停止命令先进入 `Stopped`，再向调用方反馈清理异常；
 新管线打开失败时先进入 `Failed`，异常同时保留打开和清理失败的信息。
 
-`player.GetDiagnosticInfo()?.LastSeek?.ActualPosition` 只在当前跳转仍保留已完成的首帧任务时可读，其他情况返回 null。
+`player.GetDiagnosticInfo()?.LastSeek?.ActualPosition` 保留最近一次已执行定位的首帧 PTS。尚未命中或直接定位到媒体末尾时为空。
 Seek 自适应合并仍使用执行所需的定位耗时、首帧耗时和合并数量；不维护额外轨迹或历史首帧记录。
 网络包丢弃计数、累计重连次数和读取超时累计次数字段已删除。

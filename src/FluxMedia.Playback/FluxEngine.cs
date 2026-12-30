@@ -30,6 +30,9 @@ public static class FluxEngine
     /// </summary>
     private static Task? _shutdownTask;
 
+    /// <summary>已隔离且设备调用尚未退出的音频工作器数量，包含已关闭的播放器。</summary>
+    public static int PendingAudioRetirements => Internal.Audio.PlaybackAudioLifetime.PendingCount;
+
     /// <summary>
     /// 是否已启动且未进入关闭流程。
     /// </summary>
@@ -130,7 +133,11 @@ public static class FluxEngine
     /// <summary>
     /// 同步等待所有播放器停止。
     /// </summary>
-    public static void Stop() => StopAsync().GetAwaiter().GetResult();
+    public static void Stop()
+    {
+        Player.CheckSynchronousEngineCall(nameof(StopAsync));
+        StopAsync().GetAwaiter().GetResult();
+    }
     /// <summary>
     /// 释放全部播放器后再关闭原生环境；重复调用共享任务。
     /// </summary>
@@ -149,7 +156,11 @@ public static class FluxEngine
     /// <summary>
     /// 同步等待引擎关闭。
     /// </summary>
-    public static void Shutdown() => ShutdownAsync().GetAwaiter().GetResult();
+    public static void Shutdown()
+    {
+        Player.CheckSynchronousEngineCall(nameof(ShutdownAsync));
+        ShutdownAsync().GetAwaiter().GetResult();
+    }
     /// <summary>
     /// 等待播放器归还资源后清除共享状态。
     /// </summary>
@@ -163,6 +174,8 @@ public static class FluxEngine
                 await Task.WhenAll(players.Select(player => player.DisposeAsync().AsTask())).ConfigureAwait(false);
             }
             catch (Exception exception) { errors.Add(exception); }
+            PlaybackWorkers.Clear();
+            VideoFramePool.Clear();
             Release(FFmpegNativeRuntime.Shutdown);
             if (errors.Count == 0)
                 Logger.Info(nameof(FluxEngine), "Event=EngineStopped");

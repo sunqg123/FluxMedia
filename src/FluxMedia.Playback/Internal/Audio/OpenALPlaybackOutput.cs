@@ -1,15 +1,31 @@
 
+using System.Runtime.InteropServices;
+
 namespace FluxMedia.Playback.Internal.Audio;
 
 /// <summary>
-/// Linux OpenAL 流式 PCM 输出实现。应用需要安装提供 libopenal.so.1 的 OpenAL 运行库。
+/// Linux 和 macOS 的 OpenAL 流式 PCM 输出。
 /// </summary>
 internal sealed partial class OpenALPlaybackOutput : IAudioOutputDevice
 {
     /// <summary>
     /// 最大已排队缓冲区。
     /// </summary>
-    private const int MaxQueuedBuffers = 16;
+    private int _maxQueuedBuffers;
+    private readonly Stack<uint> _available = new();
+    private double _bytesPerSecond;
+    private TimeSpan _fallbackDelay = TimeSpan.FromMilliseconds(40);
+    private bool _canReadOffset = true;
+    private GetLatency? _getLatency;
+    private SetContext? _setThread;
+    private GetContext? _getThread;
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private unsafe delegate void GetLatency(uint source, int parameter, double* values);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate byte SetContext(IntPtr context);
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    private delegate IntPtr GetContext();
 
     /// <summary>
     /// OpenAL 无错误状态。
@@ -129,6 +145,11 @@ internal sealed partial class OpenALPlaybackOutput : IAudioOutputDevice
     /// </summary>
     public bool IsAvailable => _state is AudioOutputState.Initialized or AudioOutputState.Playing or AudioOutputState.Paused or AudioOutputState.Stopped;
 
+    internal bool UsesLatencyExtension => _getLatency != null;
+    internal bool UsesThreadContext => _setThread != null;
+
+    public bool IsPrimed => _state == AudioOutputState.Playing;
+
     /// <summary>
     /// 后端名称。
     /// </summary>
@@ -150,7 +171,7 @@ internal sealed partial class OpenALPlaybackOutput : IAudioOutputDevice
     /// <summary>
     /// 打开 OpenAL 设备并创建音频源和缓冲区。
     /// </summary>
-    public void Initialize(int sampleRate, int channels)
+    public void Initialize(int sampleRate, int channels, AudioBufferPlan plan)
     {
         lock (_lifetimeSync)
         {
@@ -182,11 +203,18 @@ internal sealed partial class OpenALPlaybackOutput : IAudioOutputDevice
                     throw new InvalidOperationException("OpenAL 无法创建音频上下文。");
                 }
 
-                lock (ContextSync)
+                _setThread = OpenALNative.Find<SetContext>("ALC_EXT_thread_local_context", "alcSetThreadContext", _device);
+                _getThread = OpenALNative.Find<GetContext>("ALC_EXT_thread_local_context", "alcGetThreadContext", _device);
+                if (_getThread == null) _setThread = null;
+                using (EnterContext())
                 {
                     try
                     {
-                        EnsureContextCurrent();
+                        _getLatency = OpenALNative.Find<GetLatency>("AL_SOFT_source_latency", "alGetSourcedvSOFT");
+                        _maxQueuedBuffers = plan.MaxQueuedBuffers;
+                        _bytesPerSecond = sampleRate * (double)channels * sizeof(short);
+                        if (_getLatency == null && OpenALNative.IsMacOS)
+                            _fallbackDelay = CoreAudioTiming.TryRead() ?? _fallbackDelay;
                         OpenALNative.AlGenSources(1, out _source);
                         ThrowIfAlError("alGenSources");
                         _format = new PcmAudioFormat(sampleRate, channels);
@@ -216,7 +244,7 @@ internal sealed partial class OpenALPlaybackOutput : IAudioOutputDevice
     /// </summary>
     public void Play()
     {
-        lock (ContextSync)
+        using (EnterContext())
         {
             if (!PrepareOperation())
                 return;
@@ -231,13 +259,14 @@ internal sealed partial class OpenALPlaybackOutput : IAudioOutputDevice
     /// </summary>
     public void Pause()
     {
-        lock (ContextSync)
+        using (EnterContext())
         {
             if (!PrepareOperation())
                 return;
             OpenALNative.AlSourcePause(_source);
             ThrowIfAlError("alSourcePause");
             _state = AudioOutputState.Paused;
+            Monitor.PulseAll(_lifetimeSync);
         }
     }
 
@@ -246,7 +275,7 @@ internal sealed partial class OpenALPlaybackOutput : IAudioOutputDevice
     /// </summary>
     public void Stop()
     {
-        lock (ContextSync)
+        using (EnterContext())
         {
             if (!PrepareOperation())
                 return;
@@ -262,7 +291,7 @@ internal sealed partial class OpenALPlaybackOutput : IAudioOutputDevice
     /// </summary>
     public void Clear()
     {
-        lock (ContextSync)
+        using (EnterContext())
         {
             if (!PrepareOperation())
                 return;
@@ -278,7 +307,7 @@ internal sealed partial class OpenALPlaybackOutput : IAudioOutputDevice
     /// </summary>
     public void SetVolume(double volume, bool muted)
     {
-        lock (ContextSync)
+        using (EnterContext())
         {
             _volume = Math.Clamp(volume, 0, 1);
             _muted = muted;
@@ -299,59 +328,70 @@ internal sealed partial class OpenALPlaybackOutput : IAudioOutputDevice
             return;
         }
 
-        var data = pcm.ToArray();
-        Write(data, data.Length);
-    }
-
-    /// <summary>
-    /// 写入数据供后续处理。
-    /// </summary>
-    private void Write(byte[] pcm, int length)
-    {
-        if (length <= 0)
-            return;
+        var started = System.Diagnostics.Stopwatch.GetTimestamp();
         while (true)
         {
-            lock (ContextSync)
+            using (EnterContext())
             {
                 if (!PrepareOperation() || _format is null)
                     return;
                 ReclaimProcessedBuffers();
-                OpenALNative.AlGetSourcei(_source, AlBuffersQueued, out var queued);
-                ThrowIfAlError("alGetSourcei(AL_BUFFERS_QUEUED)");
-                if (queued < MaxQueuedBuffers)
+                if (_queuedBufferSizes.Count < _maxQueuedBuffers)
                 {
-                    QueuePcmBuffer(pcm, length);
+                    QueuePcmBuffer(pcm);
                     EnsurePlaying();
                     return;
                 }
             }
-            Thread.Sleep(5);
+            if (PlaybackClock.ElapsedSince(started).TotalSeconds > 2)
+                throw new TimeoutException("等待音频设备写入超时。");
+            // 硬件没有回调时，按队首剩余时长等待，暂停和停止可提前唤醒。
+            lock (_lifetimeSync)
+            {
+                if (_disposed || _state == AudioOutputState.Stopped) return;
+                if (_queuedBufferSizes.Count > 0)
+                    Monitor.Wait(_lifetimeSync, (int)Math.Clamp(_queuedBufferSizes.Peek() * 500 / _bytesPerSecond, 1, 20));
+            }
         }
     }
 
     /// <summary>
     /// 获取设备中尚未播放的音频时长。
     /// </summary>
-    public TimeSpan GetBufferedDuration()
+    public unsafe TimeSpan GetBufferedDuration(out TimeSpan delay)
     {
-        lock (ContextSync)
+        using (EnterContext())
         {
-            if (!PrepareOperation())
-                return TimeSpan.Zero;
-            // 写入线程等待缓冲下降时，也要回收已经播完的缓冲。
+            delay = TimeSpan.Zero;
+            if (!PrepareOperation()) return TimeSpan.Zero;
             ReclaimProcessedBuffers();
-            return DurationFromBytes(Interlocked.Read(ref _queuedBytes));
+            var remaining = _queuedBytes / _bytesPerSecond;
+            if (_state != AudioOutputState.Playing) return TimeSpan.FromSeconds(remaining);
+
+            // 同一快照包含已混音的位置及混音器到输出端的延迟，二者不能重复扣除。
+            if (_getLatency != null)
+            {
+                double* pair = stackalloc double[2];
+                _getLatency(_source, 0x1201 /* AL_SEC_OFFSET_LATENCY_SOFT */, pair);
+                if (OpenALNative.AlGetError() == AlNoError && pair[0] >= 0 && pair[0] <= remaining + 0.001
+                    && pair[1] >= 0 && pair[1] < 5)
+                {
+                    delay = TimeSpan.FromSeconds(pair[1]);
+                    return TimeSpan.FromSeconds(Math.Max(0, remaining - pair[0]));
+                }
+            }
+            delay = _fallbackDelay;
+            if (_canReadOffset && _queuedBytes > 0)
+            {
+                OpenALNative.AlGetSourcei(_source, 0x1026 /* AL_BYTE_OFFSET */, out var bytes);
+                _canReadOffset = OpenALNative.AlGetError() == AlNoError;
+                if (_canReadOffset && bytes > 0) remaining -= bytes / _bytesPerSecond;
+            }
+            return TimeSpan.FromSeconds(Math.Max(0, remaining));
         }
     }
 
-    /// <summary>
-    /// 获取音频设备的输出延迟。
-    /// </summary>
-    public TimeSpan GetDeviceDelay()
-    {
-        return _state == AudioOutputState.Playing ? TimeSpan.FromMilliseconds(40) : TimeSpan.Zero;
-    }
+    public TimeSpan DrainRemaining() => GetBufferedDuration(out _);
 
     /// <summary>
     /// 释放当前对象持有的资源。
@@ -364,14 +404,13 @@ internal sealed partial class OpenALPlaybackOutput : IAudioOutputDevice
                 return;
             try
             {
-                lock (ContextSync)
+                using (EnterContext())
                 {
                     _disposed = true;
                     try
                     {
                         if (_source != 0 && _context != IntPtr.Zero)
                         {
-                            EnsureContextCurrent();
                             OpenALNative.AlSourceStop(_source);
                             ClearQueuedBuffers();
                         }
@@ -402,18 +441,52 @@ internal sealed partial class OpenALPlaybackOutput : IAudioOutputDevice
     {
         if (_disposed || _source == 0 || _context == IntPtr.Zero)
             return false;
-        EnsureContextCurrent();
         return true;
     }
 
-    /// <summary>
-    /// 切换进程当前的音频上下文，调用方持有上下文锁。
-    /// </summary>
-    private void EnsureContextCurrent()
+    // 支持线程上下文时只串行化本实例。旧实现仍需保护进程级的上下文切换和随后的原生调用。
+    private ContextScope EnterContext() => new(this);
+
+    private readonly struct ContextScope : IDisposable
     {
-        if (OpenALNative.AlcMakeContextCurrent(_context) == 0)
+        private readonly OpenALPlaybackOutput _owner;
+        private readonly IntPtr _previous;
+        private readonly bool _shared;
+
+        public ContextScope(OpenALPlaybackOutput owner)
         {
-            throw new InvalidOperationException("OpenAL 无法在当前线程激活音频上下文。");
+            _owner = owner;
+            _previous = IntPtr.Zero;
+            Monitor.Enter(owner._lifetimeSync);
+            _shared = owner._setThread == null;
+            if (_shared) Monitor.Enter(ContextSync);
+            try
+            {
+                if (owner._context == IntPtr.Zero) return;
+                if (!_shared) _previous = owner._getThread!();
+                if ((_shared ? OpenALNative.AlcMakeContextCurrent(owner._context) : owner._setThread!(owner._context)) == 0)
+                    throw new InvalidOperationException("OpenAL 无法在当前线程激活音频上下文。");
+            }
+            catch
+            {
+                if (_shared) Monitor.Exit(ContextSync);
+                Monitor.Exit(owner._lifetimeSync);
+                throw;
+            }
+        }
+
+        public void Dispose()
+        {
+            try
+            {
+                if (!_shared && _owner._context != IntPtr.Zero)
+                    _owner._setThread!(_previous);
+            }
+            finally
+            {
+                if (_shared) Monitor.Exit(ContextSync);
+                Monitor.Exit(_owner._lifetimeSync);
+            }
         }
     }
 
@@ -429,15 +502,20 @@ internal sealed partial class OpenALPlaybackOutput : IAudioOutputDevice
     /// <summary>
     /// 上传 PCM 数据并加入音频播放队列。
     /// </summary>
-    private void QueuePcmBuffer(byte[] data, int length)
+    private unsafe void QueuePcmBuffer(ReadOnlySpan<byte> data)
     {
-        OpenALNative.AlGenBuffers(1, out var buffer);
-        ThrowIfAlError("alGenBuffers");
+        var length = data.Length;
+        if (!_available.TryPop(out var buffer))
+        {
+            OpenALNative.AlGenBuffers(1, out buffer);
+            ThrowIfAlError("alGenBuffers");
+        }
 
         try
         {
             var format = _format!.Channels == 1 ? AlFormatMono16 : AlFormatStereo16;
-            OpenALNative.AlBufferData(buffer, format, data, length, _format.SampleRate);
+            fixed (byte* ptr = data)
+                OpenALNative.AlBufferData(buffer, format, (IntPtr)ptr, length, _format.SampleRate);
             ThrowIfAlError("alBufferData");
             OpenALNative.AlSourceQueueBuffers(_source, 1, ref buffer);
             ThrowIfAlError("alSourceQueueBuffers");
@@ -489,6 +567,7 @@ internal sealed partial class OpenALPlaybackOutput : IAudioOutputDevice
         UnqueueBuffers(queued);
 
         _queuedBufferSizes.Clear();
+        Monitor.PulseAll(_lifetimeSync);
         Interlocked.Exchange(ref _queuedBytes, 0);
     }
 
@@ -503,8 +582,7 @@ internal sealed partial class OpenALPlaybackOutput : IAudioOutputDevice
             ThrowIfAlError("alSourceUnqueueBuffers");
             if (buffer != 0)
             {
-                OpenALNative.AlDeleteBuffers(1, ref buffer);
-                ThrowIfAlError("alDeleteBuffers");
+                _available.Push(buffer);
             }
 
             if (_queuedBufferSizes.Count > 0)
@@ -515,19 +593,7 @@ internal sealed partial class OpenALPlaybackOutput : IAudioOutputDevice
     }
 
     /// <summary>
-    /// 按当前音频格式将字节数换算为时长。
-    /// </summary>
-    private TimeSpan DurationFromBytes(long bytes)
-    {
-        var format = _format;
-        if (format is null || format.SampleRate <= 0 || format.Channels <= 0 || format.BitsPerSample <= 0)
-            return TimeSpan.Zero;
-        var bytesPerSecond = format.SampleRate * format.Channels * (format.BitsPerSample / 8d);
-        return bytesPerSecond <= 0 ? TimeSpan.Zero : TimeSpan.FromSeconds(Math.Max(0, bytes / bytesPerSecond));
-    }
-
-    /// <summary>
-    /// 释放音源并解除当前上下文，调用方持有上下文锁。
+    /// 释放音源和已回收的缓冲区。
     /// </summary>
     private void ReleaseSource()
     {
@@ -537,14 +603,18 @@ internal sealed partial class OpenALPlaybackOutput : IAudioOutputDevice
         {
             if (_source != 0)
             {
-                EnsureContextCurrent();
                 OpenALNative.AlDeleteSources(1, ref _source);
             }
         }
         finally
         {
             _source = 0;
-            OpenALNative.AlcMakeContextCurrent(IntPtr.Zero);
+            while (_available.Count != 0)
+            {
+                var buffer = _available.Pop();
+                OpenALNative.AlDeleteBuffers(1, ref buffer);
+            }
+            if (_setThread == null) OpenALNative.AlcMakeContextCurrent(IntPtr.Zero);
         }
     }
 

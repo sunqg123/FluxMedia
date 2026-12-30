@@ -41,7 +41,9 @@ Out-of-range requests fail explicitly instead of being clamped.
 Video-only playback uses the same configured range and skips per-request audio planning.
 Live and unknown-duration sources reject rate changes in the core.
 UI presets belong to `FluxPlayerControl.DefaultSpeeds` in the Avalonia package; applications can supply their own lists and rates.
-Audio chains FFmpeg atempo filters to preserve pitch, and video follows the audible audio clock across rate changes.
+Audio and video follow a shared monotonic playback clock. The audio worker uses FFmpeg atempo for speed changes and compensates for device drift.
+For seekable local files, use `SeekFrameAsync(index)`, `NextFrameAsync()`, `PreviousFrameAsync()` or `SeekExactAsync(time)` for paused inspection.
+Frame operations index presentation timestamps in batches on demand. Use `PrepareFrameIndexAsync` to scan the whole file in advance. Frame indices start at zero. Check the returned playback result before using `CurrentFrameIndex`.
 Requests are confirmed after committing the processing chain. Paused/not-started requests return success with `IsDeferred=true`;
 observe `IsSpeedChangePending`, `RequestedSpeed`, and `LastSpeedError` for their eventual outcome.
 Candidate build failures preserve playback; errors during irreversible commit fail the pipeline.

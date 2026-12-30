@@ -147,17 +147,13 @@ internal sealed unsafe class D3D11SharedSurface : IDisposable
     }
 
     /// <summary>
-    /// 仅将已确认释放的共享表面重置为写入状态。
+    /// 已显示的纹理由显示端归还键 0，丢弃的帧仍是键 1。直接持有写锁直到 EndWrite。
     /// </summary>
-    public bool TryResetForReuse()
+    public bool TryBeginReuse()
     {
-        var result = _mutex.AcquireSync(1, 0);
-        if (result == 0)
-            return _mutex.ReleaseSync(0) == 0;
-        if (result != WaitTimeout)
-            return false;
-        // 显示端可能已交回键 0；确认所有权后才能继续复用。
-        return _mutex.AcquireSync(0, 0) == 0 && _mutex.ReleaseSync(0) == 0;
+        var result = _mutex.AcquireSync(0, 0);
+        if (result == WaitTimeout) result = _mutex.AcquireSync(1, 0);
+        return _writeLocked = result == 0;
     }
 
     /// <summary>

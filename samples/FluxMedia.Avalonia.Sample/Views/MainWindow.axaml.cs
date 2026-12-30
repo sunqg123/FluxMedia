@@ -3,7 +3,6 @@ using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Threading;
-using Avalonia.VisualTree;
 using FluxMedia.Avalonia.Sample.ViewModels;
 using FluxMedia.Playback;
 using LogConverge.Sharp;
@@ -29,6 +28,11 @@ public sealed partial class MainWindow : Window
     /// 进入全屏前的窗口状态。
     /// </summary>
     private WindowState _previousWindowState;
+    private Vector _previousOffset;
+    private Thickness _previousMargin;
+    private ScrollBarVisibility _previousScrollBar;
+    private readonly HashSet<Player> _mutedByFocus = new();
+    private Task _audioFocus = Task.CompletedTask;
 
     /// <summary>
     /// 加载窗口并绑定播放器集合。
@@ -38,8 +42,13 @@ public sealed partial class MainWindow : Window
         InitializeComponent();
         _viewModel = new MainWindowViewModel();
         DataContext = _viewModel;
+        PlayerList.ContainerPrepared += (_, e) =>
+            e.Container.IsVisible = _fullScreenItem is null || ReferenceEquals(PlayerList.ItemFromContainer(e.Container), _fullScreenItem.DataContext);
         _viewModel.Players.CollectionChanged += (_, _) =>
+        {
             Dispatcher.UIThread.Post(UpdatePlayerLayout, DispatcherPriority.Loaded);
+            if (_fullScreenItem is not null) UpdateAudioFocus();
+        };
         PlayerScroll.SizeChanged += (_, _) => UpdatePlayerLayout();
         Opened += (_, _) => UpdatePlayerLayout();
     }
@@ -84,16 +93,56 @@ public sealed partial class MainWindow : Window
         }
         _fullScreenItem = item;
         _previousWindowState = WindowState;
+        _previousOffset = PlayerScroll.Offset;
+        _previousMargin = PlayerList.Margin;
+        _previousScrollBar = PlayerScroll.VerticalScrollBarVisibility;
+        PlayerScroll.Offset = default;
         Header.IsVisible = false;
         PlayerList.Margin = new Thickness(0);
         PlayerScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
-        foreach (var view in PlayerList.GetVisualDescendants().OfType<PlayerItemView>())
-        {
-            view.IsVisible = ReferenceEquals(view, item);
-        }
+        UpdateContainers();
+        UpdateAudioFocus();
         item.SetFullScreen(true);
         WindowState = WindowState.FullScreen;
         Dispatcher.UIThread.Post(UpdatePlayerLayout, DispatcherPriority.Loaded);
+    }
+
+    private void UpdateContainers()
+    {
+        foreach (var player in _viewModel.Players)
+        {
+            // UniformGrid 排列的是 ItemsControl 生成的容器，隐藏模板内的卡片仍会占一格。
+            if (PlayerList.ContainerFromItem(player) is { } container)
+                container.IsVisible = _fullScreenItem is null || ReferenceEquals(player, _fullScreenItem.DataContext);
+        }
+        UpdatePlayerLayout();
+    }
+
+    // 用户原本静音的卡片不进入恢复集合。串行处理快速进出全屏，避免异步静音覆盖退出操作。
+    private void UpdateAudioFocus() => _audioFocus = ApplyAudioFocusAsync(_audioFocus);
+
+    private async Task ApplyAudioFocusAsync(Task previous)
+    {
+        await previous;
+        var focused = _fullScreenItem?.DataContext as Player;
+        _mutedByFocus.RemoveWhere(p => p.IsDisposed || !_viewModel.Players.Contains(p));
+        foreach (var player in _viewModel.Players.ToArray())
+        {
+            var suppress = focused is not null && !ReferenceEquals(player, focused);
+            if (player.IsDisposed || (suppress ? player.IsMuted : !_mutedByFocus.Contains(player))) continue;
+            try
+            {
+                var result = await player.SetMutedAsync(suppress);
+                if (!result.IsSuccess) continue;
+                if (suppress) _mutedByFocus.Add(player);
+                else _mutedByFocus.Remove(player);
+            }
+            catch (ObjectDisposedException) { _mutedByFocus.Remove(player); }
+            catch (Exception error)
+            {
+                Log.Error(nameof(MainWindow), $"SessionId={player.InstanceId} Event=AudioFocusFailed", error);
+            }
+        }
     }
 
     /// <summary>
@@ -101,8 +150,7 @@ public sealed partial class MainWindow : Window
     /// </summary>
     private void UpdatePlayerLayout()
     {
-        var panel = PlayerList.GetVisualDescendants().OfType<UniformGrid>().FirstOrDefault();
-        if (panel is not null)
+        if (PlayerList.ItemsPanelRoot is UniformGrid panel)
         {
             panel.Columns = _fullScreenItem is not null
                 || _viewModel.Players.Count <= 1
@@ -137,15 +185,18 @@ public sealed partial class MainWindow : Window
         }
         _fullScreenItem = null;
         item.SetFullScreen(false);
-        foreach (var view in PlayerList.GetVisualDescendants().OfType<PlayerItemView>())
-        {
-            view.IsVisible = true;
-        }
+        UpdateContainers();
+        UpdateAudioFocus();
         Header.IsVisible = true;
-        PlayerList.Margin = new Thickness(14);
-        PlayerScroll.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+        PlayerList.Margin = _previousMargin;
+        PlayerScroll.VerticalScrollBarVisibility = _previousScrollBar;
         WindowState = _previousWindowState;
-        Dispatcher.UIThread.Post(UpdatePlayerLayout, DispatcherPriority.Loaded);
+        UpdatePlayerLayout();
+        // 全屏期间滚动范围为零，待列表重新测量后再恢复。
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_fullScreenItem is null) PlayerScroll.Offset = _previousOffset;
+        }, DispatcherPriority.Loaded);
     }
 
     /// <summary>

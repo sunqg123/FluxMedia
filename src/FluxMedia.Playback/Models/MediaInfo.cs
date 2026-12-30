@@ -48,6 +48,9 @@ public sealed record MediaInfo(TimeSpan Duration, IReadOnlyList<CodecInfo> Codec
         get; init;
     }
 
+    /// <summary>容器声明的视频帧数，未知时为空。</summary>
+    public long? VideoFrameCount { get; init; }
+
     /// <summary>
     /// 视频编解码器。
     /// </summary>

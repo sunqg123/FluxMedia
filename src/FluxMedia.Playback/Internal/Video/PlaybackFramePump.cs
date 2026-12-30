@@ -1,92 +1,100 @@
 using FluxMedia.Core.Models;
-using System.Threading.Channels;
 
 namespace FluxMedia.Playback.Internal;
 
-/// <summary>
-/// 一次管线运行独占的最新帧队列。
-/// </summary>
-internal sealed class PlaybackFramePump : IDisposable
+/// <summary>单槽交付。解码不等待订阅者，交付不依赖线程池空闲。</summary>
+internal sealed class PlaybackFramePump(PlaybackVideoFrameHub output, Action<VideoFrame> publish,
+    Action<long> notifyProgress, Action<VideoFrame>? acceptPendingSeek = null) : IDisposable
 {
-    /// <summary>
-    /// 待发布帧，旧管线永远不能写入新管线的队列。
-    /// </summary>
-    private readonly Channel<VideoFrame> _input = Channel.CreateBounded<VideoFrame>(new BoundedChannelOptions(1)
-    {
-        FullMode = BoundedChannelFullMode.Wait,
-        SingleReader = false,
-        SingleWriter = false
-    });
-    /// <summary>
-    /// 跨管线共用的公开帧输出。
-    /// </summary>
-    private readonly PlaybackVideoFrameHub _output;
-    /// <summary>
-    /// 绑定本次管线的帧回调。
-    /// </summary>
-    private readonly Func<VideoFrame, ValueTask> _publish;
+    private readonly object _gate = new();
+    private VideoFrame? _pending;
+    private long? _progress;
+    private bool _completed;
+    private bool _dispatching;
 
-    /// <summary>
-    /// 绑定输出端与帧回调。
-    /// </summary>
-    public PlaybackFramePump(PlaybackVideoFrameHub output, Func<VideoFrame, ValueTask> publish)
+    public void NotifyProgress(long version)
     {
-        _output = output;
-        _publish = publish;
+        lock (_gate)
+        {
+            if (_completed || _pending is not null) return;
+            _progress = version;
+            Monitor.Pulse(_gate);
+        }
     }
-    /// <summary>
-    /// 接管原始帧，覆盖旧帧时立即释放。
-    /// </summary>
+
     public void Queue(VideoFrame frame)
     {
-        if (!frame.IsCurrent)
+        VideoFrame? release = frame;
+        lock (_gate)
         {
-            frame.Dispose();
-            return;
+            if (!_completed && frame.IsCurrent)
+            {
+                release = _pending;
+                _pending = frame;
+                _progress = null;
+                if (_dispatching) acceptPendingSeek?.Invoke(frame);
+                Monitor.Pulse(_gate);
+            }
         }
-        while (_input.Reader.TryRead(out var previous))
+        release?.Dispose();
+    }
+
+    // 正常结束保留末帧，取消则直接归还未交付帧。
+    public void Complete()
+    {
+        lock (_gate)
         {
-            previous.Dispose();
-        }
-        if (!_input.Writer.TryWrite(frame))
-        {
-            frame.Dispose();
+            _completed = true;
+            Monitor.Pulse(_gate);
         }
     }
-    /// <summary>
-    /// 正常结束时允许帧泵消费最后一帧。
-    /// </summary>
-    public void Complete() => _input.Writer.TryComplete();
-    /// <summary>
-    /// 持续发布最新帧，任何退出路径均归还残留帧。
-    /// </summary>
-    public async Task RunAsync(CancellationToken cancellationToken)
+
+    public Task RunAsync(CancellationToken token) => PlaybackWorkers.Start(() => Run(token));
+
+    private void Run(CancellationToken token)
     {
+        using var registration = token.Register(Dispose);
         try
         {
-            await foreach (var frame in _input.Reader.ReadAllAsync(cancellationToken).ConfigureAwait(false))
+            while (true)
             {
-                try
+                VideoFrame? frame;
+                long? progress;
+                lock (_gate)
                 {
-                    cancellationToken.ThrowIfCancellationRequested();
-                    if (!frame.IsCurrent)
-                        continue;
-                    await _output.PublishAsync(frame, _publish).ConfigureAwait(false);
+                    _dispatching = false;
+                    while (_pending is null && _progress is null && !_completed)
+                        Monitor.Wait(_gate);
+                    frame = _pending;
+                    progress = _progress;
+                    if (frame is null && progress is null) return;
+                    _dispatching = true;
+                    _pending = null;
+                    _progress = null;
                 }
-                finally { frame.Dispose(); }
+
+                using (frame)
+                {
+                    if (token.IsCancellationRequested) return;
+                    if (frame is { IsCurrent: true }) output.Publish(frame, publish);
+                    else if (progress.HasValue) notifyProgress(progress.Value);
+                }
             }
         }
         finally { Dispose(); }
     }
-    /// <summary>
-    /// 关闭入口并归还所有未发布帧，可重复调用。
-    /// </summary>
+
     public void Dispose()
     {
-        _input.Writer.TryComplete();
-        while (_input.Reader.TryRead(out var frame))
+        VideoFrame? release;
+        lock (_gate)
         {
-            frame.Dispose();
+            _completed = true;
+            release = _pending;
+            _pending = null;
+            _progress = null;
+            Monitor.Pulse(_gate);
         }
+        release?.Dispose();
     }
 }

@@ -42,6 +42,7 @@
   </ItemGroup>
   <ItemGroup>
     <InternalsVisibleTo Include="FluxMedia.Avalonia" />
+    <InternalsVisibleTo Include="FluxMedia.Playback.Tests" />
     <Compile Include="..\Shared\CompilerServices\IsExternalInit.cs" Link="CompilerServices\IsExternalInit.cs" />
   </ItemGroup>
 </Project>

@@ -41,6 +41,7 @@ internal static unsafe class FFmpegMediaInfoReader
                     VideoWidth = codecParameters->width,
                     VideoHeight = codecParameters->height,
                     VideoFrameRate = GetFrameRate(stream),
+                    VideoFrameCount = stream->nb_frames > 0 ? stream->nb_frames : null,
                     VideoCodec = codec
                 };
             }

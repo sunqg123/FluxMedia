@@ -1,7 +1,7 @@
 # 诊断边界
 
 `FluxMedia.Playback/Diagnostics` 与 `Internal` 同级，包含诊断模型、Player 查询入口及按需投影实现。
-正常播放文件不引用诊断类型，不向诊断发送专用回调；诊断不提交控制命令、维护历史或写入健康日志。
+队列在查询时生成状态快照。诊断不提交控制命令，不保存历史队列或写入健康日志。
 FFmpeg 参数描述只在诊断侧缓存最近一次媒体和配置的结果；身份不变时复用，查询新媒体或新配置时替换，不在打开或解码路径维护缓存。
 
 ## 保留的数据
@@ -43,7 +43,13 @@ if (diagnostic is not null)
 文件系统可能被其他进程修改，文件属性表示读取时所见的路径状态。
 PlayerBinding 的 RecordingState 和 IsRecording 按实际变化通知；Recording 在媒体、录制状态或媒体切换的诊断可用性变化时通知。
 录制中的包数、文件大小和错误可能在状态不变时更新，持续显示这些数据应由使用方按需调用 GetRecordingDiagnosticInfo；音量和倍速操作不触发录制诊断刷新。
-Seek 首帧任务退出后不保留额外历史，已无法读取的首帧位置和时间点为 null。
+普通和精确定位都保留最近一次实际执行的 LastSeek。首帧确认时同时记录 ActualPosition、FirstFrameTimelineId 和 FirstFrameSequence。未命中时三者均为空。FirstUiFrameElapsed 沿用原字段名，计至核心确认目标帧，不含应用回调耗时和实际合成时间。跳转和队列等待耗时来自单调时钟。
+
+AudioRetiredFor 表示本播放器隔离音频调用后仍在等待退出的时长。没有待退出调用时为 null。FluxEngine.PendingAudioRetirements 是进程内正在等待退出的设备工作器总数，含已关闭播放器。持续不归零时应检查音频驱动和设备状态。
+
+公共进度通过 Player.Position 读取。VideoCurrentTime 是当前代视频调度到的 PTS，首帧前可以为空。隐藏时它也可来自未转换的帧。AudioCurrentTime 是设备可听位置估算值。二者之差不能代表扬声器和屏幕间的物理延迟。
+
+Health.VideoPackets 和 Health.AudioPackets 分别提供压缩包数量、字节数、缓存时长、水位和完成状态。SinceLastRead 表示自解码线程上次取包以来经过的时间。CurrentWriteWait 与 TotalWriteWait 分别记录当前和累计受阻写入时长。WaitReason 描述进入等待时的条件，区分预读限流、硬容量、暂停和首帧准备。正常预读限流和暂停都可能影响队列状态，不能只根据单个数值判定设备故障。
 
 ## API 调整
 

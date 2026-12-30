@@ -18,6 +18,8 @@ internal sealed class NullAudioOutputDevice : IAudioOutputDevice
     /// </summary>
     public bool IsAvailable => false;
 
+    public bool IsPrimed => false;
+
     /// <summary>
     /// 后端名称。
     /// </summary>
@@ -39,7 +41,7 @@ internal sealed class NullAudioOutputDevice : IAudioOutputDevice
     /// <summary>
     /// 记录音频格式并将空输出设备设为就绪。
     /// </summary>
-    public void Initialize(int sampleRate, int channels)
+    public void Initialize(int sampleRate, int channels, AudioBufferPlan plan)
     {
     }
 
@@ -81,12 +83,9 @@ internal sealed class NullAudioOutputDevice : IAudioOutputDevice
     /// <summary>
     /// 获取设备中尚未播放的音频时长。
     /// </summary>
-    public TimeSpan GetBufferedDuration() => TimeSpan.Zero;
+    public TimeSpan GetBufferedDuration(out TimeSpan delay) => delay = TimeSpan.Zero;
 
-    /// <summary>
-    /// 获取音频设备的输出延迟。
-    /// </summary>
-    public TimeSpan GetDeviceDelay() => TimeSpan.Zero;
+    public TimeSpan DrainRemaining() => TimeSpan.Zero;
 
     /// <summary>
     /// 写入数据供后续处理。

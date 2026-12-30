@@ -1,3 +1,5 @@
+using System.Diagnostics;
+using FluxMedia.Playback;
 using FFmpeg.AutoGen;
 using System.Threading.Channels;
 
@@ -21,12 +23,15 @@ internal sealed unsafe partial class FFmpegPacketQueue : IDisposable
     /// <summary>
     /// 两条轨道都有数据时的读前包数目标。
     /// </summary>
-    private readonly int _readAheadTarget;
+    private int _readAheadTarget;
+    private TimeSpan _targetDuration;
+    private int _packetLimit;
+    private readonly Action? _onSpace;
 
     /// <summary>
     /// 有序队列的压缩数据字节预算，为零时不额外限制。
     /// </summary>
-    private readonly long _packetBytesLimit;
+    private long _packetBytesLimit;
 
     /// <summary>
     /// 当前缓存的数据包有效字节数，由同步锁保护。
@@ -41,17 +46,15 @@ internal sealed unsafe partial class FFmpegPacketQueue : IDisposable
     /// <summary>
     /// 将原生时间戳换算为秒的时间基。
     /// </summary>
-    private AVRational _timeBase;
+    private double _secondsPerTick;
+
+    private static double SecondsPerTick(AVRational timeBase) => timeBase.num > 0 && timeBase.den > 0
+        ? (double)timeBase.num / timeBase.den : 1d / ffmpeg.AV_TIME_BASE;
 
     /// <summary>
     /// 缺少时间戳时采用的默认单包时长。
     /// </summary>
     private TimeSpan _fallbackPacketDuration;
-
-    /// <summary>
-    /// 媒体原始时间戳的归零起点。
-    /// </summary>
-    private TimeSpan _timestampOrigin;
 
     /// <summary>
     /// 是否已释放资源。
@@ -78,15 +81,49 @@ internal sealed unsafe partial class FFmpegPacketQueue : IDisposable
     /// </summary>
     private int _queuedPacketCount;
 
-    /// <summary>
-    /// 当前缓冲区首个数据包的媒体时间。
-    /// </summary>
-    private TimeSpan? _firstTimestamp;
+    // 高水位后等到低水位才恢复正常预读。另一轨缺包时仍可使用有界的额外容量。
+    private bool _atTarget;
+    private long _lastRead;
+    private long _blockedAt;
+    private long _waitedTicks;
 
-    /// <summary>
-    /// 当前缓冲区末个数据包的媒体时间。
-    /// </summary>
-    private TimeSpan? _lastTimestamp;
+    // 独立保护等待统计，避免反压通知锁和队列锁相互嵌套。
+    private readonly object _waitGate = new();
+    private PacketQueueWaitReason _waitReason;
+
+    public void BeginWait(PacketQueueWaitReason reason)
+    {
+        lock (_waitGate)
+        {
+            _blockedAt = Stopwatch.GetTimestamp();
+            _waitReason = reason;
+        }
+    }
+
+    public void EndWait()
+    {
+        lock (_waitGate)
+        {
+            _waitedTicks += Stopwatch.GetTimestamp() - _blockedAt;
+            _blockedAt = 0;
+            _waitReason = PacketQueueWaitReason.None;
+        }
+    }
+
+    public PacketQueueDiagnosticInfo Snapshot()
+    {
+        lock (_sync)
+        lock (_waitGate)
+        {
+            var now = Stopwatch.GetTimestamp();
+            var current = _blockedAt == 0 ? 0 : now - _blockedAt;
+            static TimeSpan Duration(long ticks) => TimeSpan.FromSeconds((double)ticks / Stopwatch.Frequency);
+            return new PacketQueueDiagnosticInfo(Count, _queuedPacketBytes, _bufferedDuration,
+                _targetDuration == TimeSpan.Zero ? Count >= _readAheadTarget : _atTarget, _completed,
+                _lastRead == 0 ? null : Duration(now - _lastRead),
+                Duration(current), Duration(_waitedTicks + current)) { WaitReason = _waitReason };
+        }
+    }
 
     /// <summary>
     /// 队列当前缓存的媒体时长。
@@ -97,12 +134,14 @@ internal sealed unsafe partial class FFmpegPacketQueue : IDisposable
     /// 初始化 FFmpeg 数据包队列所需的状态和资源。
     /// </summary>
     public FFmpegPacketQueue(int capacity, AVRational timeBase = default, TimeSpan? fallbackPacketDuration = null,
-        bool requireKeyFrameAfterOverflow = false, int maxPacketCount = 0, long packetBytesLimit = 0)
+        bool requireKeyFrameAfterOverflow = false, int maxPacketCount = 0, long packetBytesLimit = 0, Action? onSpace = null)
     {
         _readAheadTarget = Math.Max(1, capacity);
         _packetBytesLimit = packetBytesLimit;
+        _packetLimit = Math.Max(_readAheadTarget, maxPacketCount);
+        _onSpace = onSpace;
         _requireKeyFrameAfterOverflow = requireKeyFrameAfterOverflow;
-        _timeBase = timeBase.num == 0 || timeBase.den == 0 ? new AVRational { num = 1, den = ffmpeg.AV_TIME_BASE } : timeBase;
+        _secondsPerTick = SecondsPerTick(timeBase);
         _fallbackPacketDuration = fallbackPacketDuration ?? TimeSpan.FromMilliseconds(33);
         _channel = Channel.CreateBounded<FFmpegPacketLease>(new BoundedChannelOptions(Math.Max(_readAheadTarget, maxPacketCount))
         {
@@ -139,23 +178,46 @@ internal sealed unsafe partial class FFmpegPacketQueue : IDisposable
     public int Count => Volatile.Read(ref _queuedPacketCount);
 
     /// <summary>
-    /// 当前包数是否达到常规读前目标。
+    /// 实际可消费时长按包持续时间求和，时间戳空洞不能充当缓存。
     /// </summary>
-    public bool HasReachedReadAheadTarget => Count >= _readAheadTarget;
+    public bool HasReachedReadAheadTarget(double rate)
+    {
+        if (_targetDuration == TimeSpan.Zero) return Count >= _readAheadTarget;
+        lock (_sync)
+        {
+            var target = _targetDuration.Ticks * Math.Clamp(rate, 0.5, 4);
+            var low = Math.Max(_fallbackPacketDuration.Ticks, target - Math.Max(_fallbackPacketDuration.Ticks, target / 4));
+            _atTarget = Count >= 2 && _bufferedDuration.Ticks >= (_atTarget ? low : target);
+            return _atTarget;
+        }
+    }
+
+    // 仅用于本地文件，在发布读包闸门之前配置。目标水位用于普通播放，上限给交错不均的两轨留空间。
+    public void ConfigureLocalBudget(bool video, long bitRate)
+    {
+        var seconds = _fallbackPacketDuration.TotalSeconds;
+        if (seconds <= 0 || _packetBytesLimit <= 0) return;
+        var target = Math.Ceiling((video ? 0.125 : 0.5) / seconds);
+        _readAheadTarget = (int)Math.Clamp(target, _readAheadTarget, Math.Max(_readAheadTarget, video ? 128 : 256));
+        _targetDuration = TimeSpan.FromSeconds(_readAheadTarget * seconds);
+        _packetLimit = (int)Math.Clamp(Math.Ceiling(4 / seconds), Math.Max(_readAheadTarget, video ? 64 : 128), _packetLimit);
+        // 以四秒平均码率加一倍突发余量估算，缺失码率时沿用原保护上限。
+        if (bitRate > 0)
+            _packetBytesLimit = Math.Clamp(bitRate, video ? 4L << 20 : 512L << 10, _packetBytesLimit);
+    }
 
     /// <summary>
-    /// 设置数据包时间基、默认时长和时间起点。
+    /// 在开始读取前设置数据包时间基和缺省时长。
     /// </summary>
-    public void ConfigureTiming(AVRational timeBase, TimeSpan? fallbackPacketDuration = null, TimeSpan? timestampOrigin = null)
+    public void ConfigureTiming(AVRational timeBase, TimeSpan? fallbackPacketDuration = null)
     {
         lock (_sync)
         {
-            _timeBase = timeBase.num == 0 || timeBase.den == 0 ? new AVRational { num = 1, den = ffmpeg.AV_TIME_BASE } : timeBase;
+            _secondsPerTick = SecondsPerTick(timeBase);
             if (fallbackPacketDuration is not null)
             {
                 _fallbackPacketDuration = fallbackPacketDuration.Value;
             }
-            _timestampOrigin = timestampOrigin ?? TimeSpan.Zero;
         }
     }
 
@@ -208,7 +270,7 @@ internal sealed unsafe partial class FFmpegPacketQueue : IDisposable
             }
             if (_channel.Reader.TryRead(out var stale))
             {
-                OnPacketDequeued(stale);
+                OnPacketDequeued(stale, consumed: false);
                 stale.Dispose();
                 if (_channel.Writer.TryWrite(packet))
                 {
@@ -230,6 +292,7 @@ internal sealed unsafe partial class FFmpegPacketQueue : IDisposable
         {
             ThrowIfDisposed();
             // 允许空队列接纳一枚超大包，否则无法继续读取。
+            if (Count >= _packetLimit) return false;
             if (_packetBytesLimit > 0 && Count > 0 && Math.Max(0, packet.Packet->size) > _packetBytesLimit - _queuedPacketBytes)
                 return false;
             if (!_channel.Writer.TryWrite(packet))
@@ -248,26 +311,24 @@ internal sealed unsafe partial class FFmpegPacketQueue : IDisposable
         {
             ThrowIfDisposed();
             _waitingForKeyPacket = false;
+            _lastRead = 0;
             while (_channel.Reader.TryRead(out var packet))
             {
-                OnPacketDequeued(packet);
                 packet.Dispose();
             }
 
-            ResetTimestamps();
+            ResetAccounting();
+            _onSpace?.Invoke();
         }
     }
 
-    /// <summary>
-    /// 在队列锁内丢弃旧压缩包，结束残缺 GOP。
-    /// </summary>
     private void DropBufferedPackets()
     {
         while (_channel.Reader.TryRead(out var packet))
         {
             packet.Dispose();
         }
-        ResetTimestamps();
+        ResetAccounting();
     }
 
     /// <summary>
@@ -297,92 +358,44 @@ internal sealed unsafe partial class FFmpegPacketQueue : IDisposable
             {
                 packet.Dispose();
             }
-            ResetTimestamps();
+            ResetAccounting();
         }
     }
 
-    /// <summary>
-    /// 更新入队包数和缓冲时间。
-    /// </summary>
+    // 由持有队列锁的写入和读取路径调用，时间基只在读包前配置。
+    private TimeSpan PacketDuration(FFmpegPacketLease packet)
+    {
+        var seconds = packet.Packet->duration * _secondsPerTick;
+        return seconds > 0 && seconds < TimeSpan.MaxValue.TotalSeconds / _packetLimit
+            ? TimeSpan.FromSeconds(seconds) : _fallbackPacketDuration;
+    }
+
     private void OnPacketEnqueued(FFmpegPacketLease packet)
     {
-        var timestamp = GetPacketTimestamp(packet);
-        lock (_sync)
-        {
-            if (_packetBytesLimit > 0)
-                _queuedPacketBytes += Math.Max(0, packet.Packet->size);
-            if (timestamp is null)
-            {
-                Interlocked.Increment(ref _queuedPacketCount);
-                _bufferedDuration = _bufferedDuration + _fallbackPacketDuration;
-                return;
-            }
-
-            Interlocked.Increment(ref _queuedPacketCount);
-            _lastTimestamp = timestamp.Value;
-            _firstTimestamp ??= timestamp.Value;
-            _bufferedDuration = _lastTimestamp.Value >= _firstTimestamp.Value ? _lastTimestamp.Value - _firstTimestamp.Value : _fallbackPacketDuration * Math.Max(1, Count);
-        }
+        _queuedPacketBytes += Math.Max(0, packet.Packet->size);
+        _bufferedDuration += PacketDuration(packet);
+        Interlocked.Increment(ref _queuedPacketCount);
     }
 
-    /// <summary>
-    /// 更新出队后的包数和缓冲时序。
-    /// </summary>
-    private void OnPacketDequeued(FFmpegPacketLease packet)
+    private void OnPacketDequeued(FFmpegPacketLease packet, bool consumed = true)
     {
-        var timestamp = GetPacketTimestamp(packet);
-        lock (_sync)
+        if (consumed) _lastRead = Stopwatch.GetTimestamp();
+        if (Interlocked.Decrement(ref _queuedPacketCount) == 0)
+            ResetAccounting();
+        else
         {
-            if (_packetBytesLimit > 0)
-                _queuedPacketBytes -= Math.Max(0, packet.Packet->size);
-            var count = Math.Max(0, Interlocked.Decrement(ref _queuedPacketCount));
-            if (count == 0)
-            {
-                ResetTimestamps();
-                return;
-            }
-
-            if (timestamp is not null)
-            {
-                _firstTimestamp = timestamp.Value;
-            }
-
-            if (_firstTimestamp is not null && _lastTimestamp is not null)
-            {
-                _bufferedDuration = _lastTimestamp.Value >= _firstTimestamp.Value ? _lastTimestamp.Value - _firstTimestamp.Value : _fallbackPacketDuration * count;
-            }
-            else
-            {
-                _bufferedDuration = _fallbackPacketDuration * count;
-            }
+            _queuedPacketBytes -= Math.Max(0, packet.Packet->size);
+            _bufferedDuration -= PacketDuration(packet);
         }
+        if (consumed) _onSpace?.Invoke();
     }
 
-    /// <summary>
-    /// 重置包计数和缓冲时间。
-    /// </summary>
-    private void ResetTimestamps()
+    private void ResetAccounting()
     {
         _queuedPacketBytes = 0;
-        _firstTimestamp = null;
-        _lastTimestamp = null;
         _bufferedDuration = TimeSpan.Zero;
+        _atTarget = false;
         Interlocked.Exchange(ref _queuedPacketCount, 0);
-    }
-
-    /// <summary>
-    /// 将包时间戳换算为相对媒体时间。
-    /// </summary>
-    private TimeSpan? GetPacketTimestamp(FFmpegPacketLease packet)
-    {
-        var raw = packet.Packet->dts != ffmpeg.AV_NOPTS_VALUE ? packet.Packet->dts : packet.Packet->pts;
-        if (raw == ffmpeg.AV_NOPTS_VALUE)
-            return null;
-        var seconds = raw * ffmpeg.av_q2d(_timeBase);
-        if (double.IsNaN(seconds) || double.IsInfinity(seconds))
-            return null;
-        var timestamp = TimeSpan.FromSeconds(seconds) - _timestampOrigin;
-        return timestamp < TimeSpan.Zero ? TimeSpan.Zero : timestamp;
     }
 
     /// <summary>

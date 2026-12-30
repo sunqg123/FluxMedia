@@ -11,7 +11,7 @@ namespace FluxMedia.Avalonia.Sample.ViewModels;
 /// <summary>
 /// 管理示例面板的媒体输入、录制和诊断。
 /// </summary>
-public sealed class PlayerItemViewModel : NotifyObject, IDisposable
+public sealed partial class PlayerItemViewModel : NotifyObject, IDisposable
 {
     /// <summary>
     /// 媒体文件选择回调。
@@ -26,7 +26,7 @@ public sealed class PlayerItemViewModel : NotifyObject, IDisposable
     /// <summary>
     /// 读取视频显示计数。
     /// </summary>
-    private readonly Func<FluxPlayerViewDiagnosticInfo?> _readVideoDiagnostics;
+    private readonly Func<FluxPlayerView?> _findVideoView;
 
     /// <summary>
     /// 下次输出终端快照的时间。
@@ -56,13 +56,21 @@ public sealed class PlayerItemViewModel : NotifyObject, IDisposable
     /// <summary>
     /// 关联外部播放器并初始化示例面板。
     /// </summary>
-    public PlayerItemViewModel(Player player, Func<Task<string?>> browse, Func<FluxPlayerViewDiagnosticInfo?> readVideoDiagnostics)
+    public PlayerItemViewModel(Player player, Func<Task<string?>> browse, Func<FluxPlayerView?> findVideoView)
     {
         Player = player;
         _browse = browse;
-        _readVideoDiagnostics = readVideoDiagnostics;
+        _findVideoView = findVideoView;
         if (OperatingSystem.IsLinux())
             Player.Faulted += OnPlayerFaulted;
+        FrameModeCommand = new AsyncRelayCommand(StartFrameModeAsync);
+        ExitFrameModeCommand = new RelayCommand(() => FrameMode = false);
+        PlayFramesCommand = new AsyncRelayCommand(PlayFramesAsync);
+        CancelFramesCommand = new AsyncRelayCommand(() =>
+        {
+            _frameOperation?.Cancel();
+            return Task.CompletedTask;
+        });
         BrowseCommand = new AsyncRelayCommand(BrowseAsync);
         OpenCommand = new AsyncRelayCommand(OpenAsync);
         StartRecordingCommand = new AsyncRelayCommand(StartRecordingAsync);
@@ -155,6 +163,7 @@ public sealed class PlayerItemViewModel : NotifyObject, IDisposable
             return;
         }
         _disposed = true;
+        _frameOperation?.Cancel();
         _diagnosticTimer.Stop();
         _diagnosticTimer.Tick -= OnDiagnosticTick;
         if (OperatingSystem.IsLinux())
@@ -188,6 +197,8 @@ public sealed class PlayerItemViewModel : NotifyObject, IDisposable
             ErrorText = "请输入文件路径或网络地址。";
             return Task.CompletedTask;
         }
+        _frameOperation?.Cancel();
+        FrameMode = false;
         return RunAsync(() => Player.OpenAndPlayAsync(source).AsTask());
     }
 
@@ -257,7 +268,7 @@ public sealed class PlayerItemViewModel : NotifyObject, IDisposable
         if (Player.State is PlaybackState.Created or PlaybackState.Disposed || now < _nextDiagnosticLogAt)
             return;
         _nextDiagnosticLogAt = now + 1000;
-        var view = _readVideoDiagnostics();
+        var view = _findVideoView()?.GetDiagnosticInfo();
         var audio = FormattableString.Invariant($"AudioState={diagnostic?.AudioOutputDeviceState ?? "-"} AudioAvailable={diagnostic?.AudioOutputAvailable} AudioTrack={diagnostic?.AudioStreamIndex} AudioTimeMs={diagnostic?.AudioCurrentTime?.TotalMilliseconds:F0} AudioBufferedMs={diagnostic?.Health?.AudioBufferedDuration?.TotalMilliseconds:F0}");
         var video = FormattableString.Invariant($"VideoBufferedMs={diagnostic?.VideoBufferedDuration?.TotalMilliseconds:F0} Received={view?.ReceivedFrameCount} Rendered={view?.RenderedFrameCount} Display={view?.PresentationPipeline} DisplayError={view?.GpuPresentationError}");
         Console.Error.WriteLine(FormattableString.Invariant($"[{DateTimeOffset.Now:O}] Player={Player.InstanceId:N} State={Player.State} PositionMs={Player.Position.TotalMilliseconds:F0} Seek={diagnostic?.LastSeek?.RequestId} {audio} {video}"));
@@ -272,6 +283,7 @@ public sealed class PlayerItemViewModel : NotifyObject, IDisposable
         {
             return;
         }
+        RefreshFrames();
         var diagnostic = Player.GetDiagnosticInfo();
         if (OperatingSystem.IsLinux())
             WriteDiagnosticSnapshot(diagnostic);

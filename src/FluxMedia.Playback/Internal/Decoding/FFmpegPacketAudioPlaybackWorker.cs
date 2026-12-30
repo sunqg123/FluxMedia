@@ -4,7 +4,6 @@ using FluxMedia.FFmpeg.Extensions;
 using FluxMedia.FFmpeg.Native;
 using FluxMedia.FFmpeg.Pipeline;
 using FluxMedia.Playback.Internal.Audio;
-using System.Diagnostics;
 
 namespace FluxMedia.Playback.Internal;
 
@@ -28,35 +27,10 @@ internal sealed unsafe class FFmpegPacketAudioPlaybackWorker : IDisposable
     /// </summary>
     private readonly AudioPlaybackWorkerCallbacks _callbacks;
 
-    /// <summary>
-    /// 跳转预滚容差。
-    /// </summary>
-    private static readonly TimeSpan SeekPrerollTolerance = TimeSpan.FromMilliseconds(10);
-
-    /// <summary>
-    /// 单次等待视频首帧的上限，避免视频输入不足时阻塞整条管线。
-    /// </summary>
-    private static readonly TimeSpan VideoStartWait = TimeSpan.FromSeconds(2);
-
-    /// <summary>
-    /// 输出。
-    /// </summary>
-    private readonly IAudioOutputDevice _output;
-
-    /// <summary>
-    /// 当前管线的音频时间映射。
-    /// </summary>
-    private readonly AudioPlaybackTimeline _timeline = new();
-
-    /// <summary>
-    /// 音频线程原子发布的同步时钟。
-    /// </summary>
-    private AudioClockSnapshot _clock = AudioClockSnapshot.Unavailable;
-
-    /// <summary>
-    /// 读取同一时刻的音频同步事实。
-    /// </summary>
-    public AudioClockSnapshot Clock => _disposed ? AudioClockSnapshot.Unavailable : Volatile.Read(ref _clock);
+    private readonly AudioRenderer _renderer;
+    public bool DeviceStalled => _renderer.DeviceStalled;
+    public AudioClockSnapshot Clock => _renderer.Clock;
+    public void VolumeChanged() => _renderer.VolumeChanged();
 
     /// <summary>
     /// 是否已释放资源。
@@ -91,7 +65,7 @@ internal sealed unsafe class FFmpegPacketAudioPlaybackWorker : IDisposable
         _context = context ?? throw new ArgumentNullException(nameof(context));
         _input = input ?? throw new ArgumentNullException(nameof(input));
         _callbacks = callbacks ?? throw new ArgumentNullException(nameof(callbacks));
-        _output = output ?? throw new ArgumentNullException(nameof(output));
+        _renderer = new AudioRenderer(context, output, callbacks);
         _rates = rates;
         _rateGeneration = rateGeneration;
         _stageBudget = stageBudget;
@@ -100,7 +74,8 @@ internal sealed unsafe class FFmpegPacketAudioPlaybackWorker : IDisposable
     /// <summary>
     /// 在后台运行解码任务。
     /// </summary>
-    public Task RunAsync(CancellationToken cancellationToken) => Task.Run(() => DecodeLoop(cancellationToken), CancellationToken.None);
+    public Task RunAsync(CancellationToken cancellationToken) =>
+        PlaybackWorkers.Start(() => DecodeLoop(cancellationToken));
 
     /// <summary>
     /// 释放当前对象持有的资源。
@@ -110,23 +85,7 @@ internal sealed unsafe class FFmpegPacketAudioPlaybackWorker : IDisposable
         // 先撤销提交资格，与最后一次 Applied 通知确定唯一先后顺序。
         _rates.AudioExited(_rateGeneration, completed: false, faulted: false);
         _disposed = true;
-        UpdateClock(running: false);
-        _output.Stop();
-    }
-
-    /// <summary>
-    /// 仅在暂停状态变化时操作音频设备。
-    /// </summary>
-    private bool SetOutputPaused(bool paused, ref bool wasPaused)
-    {
-        if (paused == wasPaused)
-            return false;
-        wasPaused = paused;
-        if (paused)
-            _output.Pause();
-        else
-            _output.Play();
-        return true;
+        _renderer.Retire();
     }
 
     /// <summary>
@@ -134,6 +93,7 @@ internal sealed unsafe class FFmpegPacketAudioPlaybackWorker : IDisposable
     /// </summary>
     private void DecodeLoop(CancellationToken cancellationToken)
     {
+        using var wake = cancellationToken.Register(_context.Timeline.Wake);
         var failed = false;
 
         AVCodecContext* codecContext = null;
@@ -155,80 +115,44 @@ internal sealed unsafe class FFmpegPacketAudioPlaybackWorker : IDisposable
             }
 
             FFmpegErrorHelper.ThrowIfError(ffmpeg.avcodec_parameters_to_context(codecContext, _input.Stream.CodecParameters), "avcodec_parameters_to_context");
+            // AAC 等解码器裁掉编码器填充采样时，需要包时间基才能同步修正时间戳。
+            // 在第一次进入设备前完成对共享流描述的全部读取。
+            var timeBase = _input.Stream.TimeBase;
+            var startTime = _input.Stream.StartTime;
+            codecContext->pkt_timebase = timeBase;
             FFmpegErrorHelper.ThrowIfError(ffmpeg.avcodec_open2(codecContext, codec, null), "avcodec_open2");
 
             var sampleRate = codecContext->sample_rate > 0 ? codecContext->sample_rate : 48000;
             var outputChannels = codecContext->ch_layout.nb_channels > 0 ? Math.Min((int)codecContext->ch_layout.nb_channels, 2) : 2;
 
-            tempo = new FFmpegAudioTempo(codecContext, sampleRate, outputChannels, _context.PlaybackRate(), _stageBudget);
+            tempo = new FFmpegAudioTempo(codecContext, sampleRate, outputChannels, _context.Current.Rate, _stageBudget);
 
             cancellationToken.ThrowIfCancellationRequested();
             if (_disposed)
                 throw new OperationCanceledException();
-            _output.Initialize(sampleRate, outputChannels);
-            _output.SetVolume(_callbacks.Volume(), _callbacks.IsMuted());
-            _output.Play();
-            UpdateClock(running: true);
-
+            var initialResync = _context.Current;
+            _renderer.Initialize(sampleRate, outputChannels, codecContext->frame_size, initialResync.Version);
+            var jitter = TimeSpan.FromSeconds(Math.Clamp(2 * ffmpeg.av_q2d(timeBase), 0.002, 0.010));
             frame = ffmpeg.av_frame_alloc();
             if (frame == null)
             {
                 throw new InvalidOperationException("FFmpeg audio frame allocation failed.");
             }
 
-            var wasPaused = false;
-            var initialResync = _context.Resync();
             var lastResyncVersion = initialResync.Version;
-            var initialPosition = initialResync.Version > 0 ? initialResync.Position : _context.StartPosition;
+            var initialPosition = initialResync.Position;
             var nextFrameTime = initialPosition;
             TimeSpan? prerollDropUntil = initialPosition > TimeSpan.Zero ? initialPosition : null;
-            VideoFrameEpoch? audioStartedEpoch = null;
-            void WritePcm(ReadOnlySpan<byte> pcm, int samples, double rate)
-            {
-                var sync = _context.Resync();
-                if (_disposed || cancellationToken.IsCancellationRequested || sync.Version != lastResyncVersion)
-                    return;
-                if (_output.IsAvailable && sync.FrameEpoch is { } epoch && !ReferenceEquals(epoch, audioStartedEpoch))
-                {
-                    var wait = Stopwatch.StartNew();
-                    while (!epoch.IsVideoReady && epoch.IsCurrent && !_disposed && wait.Elapsed < VideoStartWait)
-                    {
-                        if (cancellationToken.WaitHandle.WaitOne(10))
-                            return;
-                    }
-                    audioStartedEpoch = epoch;
-                }
-                // 控制预写量，让变速及时生效，并持续响应暂停和 Seek。
-                while (_output.IsAvailable && (_context.IsPaused() || _output.GetBufferedDuration() > TimeSpan.FromMilliseconds(150)))
-                {
-                    if (_disposed || cancellationToken.IsCancellationRequested || _context.Resync().Version != lastResyncVersion)
-                        return;
-                    var paused = _context.IsPaused();
-                    SetOutputPaused(paused, ref wasPaused);
-                    UpdateClock(!paused);
-                    Thread.Sleep(10);
-                }
-                if (_disposed || cancellationToken.IsCancellationRequested || _context.Resync().Version != lastResyncVersion)
-                    return;
-                if (wasPaused && !_context.IsPaused())
-                    SetOutputPaused(false, ref wasPaused);
-                _output.Write(pcm);
-                _timeline.Append(samples / (double)sampleRate, rate);
-                UpdateClock(running: true);
-            }
-            TempoPcmConsumer consume = WritePcm;
+            TempoPcmConsumer consume = (pcm, samples, rate) =>
+                _renderer.Write(pcm, samples, rate, lastResyncVersion, cancellationToken);
             var codecHandle = (nint)codecContext;
             // 只在滤镜调用之间处理请求，不能在 WritePcm 内递归排空旧图。
             void ServiceControls()
             {
-                var sync = _context.Resync();
-                if (_disposed || cancellationToken.IsCancellationRequested || _context.IsPaused()
-                    || sync.Version != lastResyncVersion)
-                    return;
-                // 等首帧时不要进入会排出旧图尾音的不可逆提交。
-                if (_output.IsAvailable && sync.FrameEpoch is { IsVideoReady: false } epoch && !ReferenceEquals(epoch, audioStartedEpoch))
-                    return;
-                SetOutputPaused(false, ref wasPaused);
+                var sync = _context.Current;
+                if (_disposed || cancellationToken.IsCancellationRequested) return;
+                _renderer.Synchronize(sync);
+                if (sync.IsPaused || sync.Version != lastResyncVersion || (_renderer.Available && !sync.Started)) return;
                 tempo = ApplyRateRequest((AVCodecContext*)codecHandle, tempo!, sampleRate, outputChannels, lastResyncVersion, consume);
             }
             cancellationToken.ThrowIfCancellationRequested();
@@ -240,15 +164,14 @@ internal sealed unsafe class FFmpegPacketAudioPlaybackWorker : IDisposable
             {
                 using (packetLease)
                 {
-                    ApplyResyncIfNeeded(codecContext, frame, ref tempo, sampleRate, outputChannels, ref lastResyncVersion, ref prerollDropUntil, ref nextFrameTime);
-                    while (!_disposed && _context.IsPaused() && !cancellationToken.IsCancellationRequested)
+                    while (!_disposed && !cancellationToken.IsCancellationRequested)
                     {
                         ApplyResyncIfNeeded(codecContext, frame, ref tempo, sampleRate, outputChannels, ref lastResyncVersion, ref prerollDropUntil, ref nextFrameTime);
-                        if (SetOutputPaused(true, ref wasPaused))
-                        {
-                            UpdateClock(running: false);
-                        }
-                        Thread.Sleep(20);
+                        var state = _context.Current;
+                        if (state.Version != lastResyncVersion) continue;
+                        _renderer.Synchronize(state);
+                        if (!state.IsPaused) break;
+                        _context.Timeline.Wait(state, cancellationToken);
                     }
                     if (_disposed || cancellationToken.IsCancellationRequested)
                     {
@@ -260,8 +183,8 @@ internal sealed unsafe class FFmpegPacketAudioPlaybackWorker : IDisposable
                         continue;
                     }
 
-                    SetOutputPaused(false, ref wasPaused);
                     ServiceControls();
+                    if (_disposed || cancellationToken.IsCancellationRequested) break;
 
                     if (packetLease is not null)
                         _callbacks.PacketConsumed?.Invoke((nint)packetLease.Packet);
@@ -280,17 +203,27 @@ internal sealed unsafe class FFmpegPacketAudioPlaybackWorker : IDisposable
                         }
 
                         FFmpegErrorHelper.ThrowIfError(receive, "avcodec_receive_frame");
-                        var currentTime = FrameTimestamp(frame, _input.Stream.TimeBase, _input.Stream.StartTime, sampleRate, ref nextFrameTime);
-                        if (ShouldDropPrerollFrame(currentTime, ref prerollDropUntil))
+                        var currentTime = FrameTimestamp(frame, timeBase, startTime, sampleRate, ref nextFrameTime);
+                        if (prerollDropUntil is { } target && nextFrameTime <= target)
                         {
                             ffmpeg.av_frame_unref(frame);
                             continue;
                         }
 
                         ServiceControls();
-                        var activeTempo = tempo!;
-                        _timeline.Anchor(currentTime, activeTempo.Rate, _context.IsLive);
-                        activeTempo.Push(frame, consume);
+                        var discontinuity = _renderer.Timeline.HasDiscontinuity(currentTime, jitter);
+                        if (discontinuity)
+                        {
+                            // 先按旧时间线送完滤镜尾音，避免将它错误标记为新段采样。
+                            var rate = tempo!.Rate;
+                            tempo.Complete(consume);
+                            tempo.Dispose();
+                            tempo = new FFmpegAudioTempo(codecContext, sampleRate, outputChannels, rate, _stageBudget);
+                            _renderer.ResetDrift();
+                        }
+                        _renderer.Timeline.AcceptInput(currentTime, nextFrameTime, prerollDropUntil ?? TimeSpan.Zero, discontinuity, _context.IsLive);
+                        prerollDropUntil = null;
+                        tempo!.Push(frame, consume);
                         ffmpeg.av_frame_unref(frame);
                     }
                 }
@@ -300,15 +233,7 @@ internal sealed unsafe class FFmpegPacketAudioPlaybackWorker : IDisposable
             if (!_disposed && !cancellationToken.IsCancellationRequested)
                 tempo!.Complete(consume);
 
-            // 等待尾音播放完；暂停和停止仍可中断等待。
-            while (!_disposed && !cancellationToken.IsCancellationRequested && _output.IsAvailable &&
-                _output.GetBufferedDuration() > TimeSpan.Zero)
-            {
-                var paused = _context.IsPaused();
-                SetOutputPaused(paused, ref wasPaused);
-                UpdateClock(!paused);
-                Thread.Sleep(10);
-            }
+            _renderer.Drain(cancellationToken);
         }
         catch (OperationCanceledException)
         {
@@ -316,21 +241,20 @@ internal sealed unsafe class FFmpegPacketAudioPlaybackWorker : IDisposable
         catch (Exception)
         {
             failed = true;
-
-            UpdateClock(running: false);
             throw;
         }
         finally
         {
             var cleanupErrors = new List<Exception>();
-            Release(_output.Stop);
             Release(() => tempo?.Dispose());
             if (frame != null)
                 ffmpeg.av_frame_free(&frame);
             if (codecContext != null)
                 ffmpeg.avcodec_free_context(&codecContext);
+            // 设备 Stop/Dispose 也可能阻塞，先归还独立解码资源，再在看门狗保护下关闭设备。
+            Release(_renderer.Stop);
+            Release(_renderer.CloseDevice);
             var cleanupFailure = cleanupErrors.Count > 0 ? new AggregateException("音频解码资源释放失败。", cleanupErrors) : null;
-            UpdateClock(running: false);
             _rates.AudioExited(_rateGeneration, !failed && cleanupFailure is null && !_disposed && !cancellationToken.IsCancellationRequested,
                 faulted: failed || cleanupFailure is not null);
             if (cleanupFailure is not null)
@@ -407,7 +331,7 @@ internal sealed unsafe class FFmpegPacketAudioPlaybackWorker : IDisposable
     private bool ApplyResyncIfNeeded(
         AVCodecContext* codecContext, AVFrame* frame, ref FFmpegAudioTempo? tempo, int sampleRate, int channels, ref long lastResyncVersion, ref TimeSpan? prerollDropUntil, ref TimeSpan nextFrameTime)
     {
-        var request = _context.Resync();
+        var request = _context.Current;
         if (request.Version == lastResyncVersion)
         {
             return false;
@@ -421,52 +345,11 @@ internal sealed unsafe class FFmpegPacketAudioPlaybackWorker : IDisposable
         }
 
         tempo?.Dispose();
-        tempo = new FFmpegAudioTempo(codecContext, sampleRate, channels, _context.PlaybackRate(), _stageBudget);
-        _timeline.Reset();
-        _output.Clear();
+        tempo = new FFmpegAudioTempo(codecContext, sampleRate, channels, request.Rate, _stageBudget);
+        _renderer.Reset(request.Version);
         prerollDropUntil = request.Position;
         nextFrameTime = request.Position;
-        UpdateClock(running: false);
         return true;
-    }
-
-    /// <summary>
-    /// 判断是否应丢弃目标时间之前的预滚帧。
-    /// </summary>
-    private static bool ShouldDropPrerollFrame(TimeSpan timestamp, ref TimeSpan? prerollDropUntil)
-    {
-        var target = prerollDropUntil;
-        if (target is null)
-            return false;
-        if (timestamp + SeekPrerollTolerance < target.Value)
-            return true;
-        prerollDropUntil = null;
-        return false;
-    }
-
-    /// <summary>
-    /// 发布当前可听位置与设备缓冲，供视频同步。
-    /// </summary>
-    private void UpdateClock(bool running)
-    {
-        if (!running)
-        {
-            Volatile.Write(ref _clock, AudioClockSnapshot.Unavailable);
-            return;
-        }
-
-        var buffered = _output.GetBufferedDuration();
-        var delay = _output.GetDeviceDelay();
-        var position = _timeline.GetPosition(buffered + delay, out var rate);
-        Volatile.Write(ref _clock, new AudioClockSnapshot
-        {
-            IsRunning = running,
-            PresentationTime = position,
-            PlaybackRate = rate,
-            BufferedDuration = buffered,
-            DeviceDelay = delay,
-            UpdatedAt = DateTimeOffset.UtcNow
-        });
     }
 
     /// <summary>

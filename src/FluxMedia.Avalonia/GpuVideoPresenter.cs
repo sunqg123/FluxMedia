@@ -5,7 +5,7 @@ using FluxMedia.Core.Models;
 namespace FluxMedia.Avalonia;
 
 /// <summary>
-/// 导入 GPU 图像，串行提交并管理导入资源。
+/// 在 UI 线程按顺序提交不同的 GPU 图像，并管理导入资源。
 /// </summary>
 internal sealed class GpuVideoPresenter : IAsyncDisposable
 {
@@ -17,7 +17,9 @@ internal sealed class GpuVideoPresenter : IAsyncDisposable
     /// <summary>
     /// 提交与释放共享同一边界，避免释放在途图像。
     /// </summary>
-    private readonly SemaphoreSlim _submissionGate = new(1, 1);
+    internal const int MaxPending = 2;
+    private readonly SemaphoreSlim _submissionGate = new(MaxPending, MaxPending);
+    private readonly HashSet<nint> _pending = new();
 
     /// <summary>
     /// 合成器绘制表面。
@@ -51,6 +53,8 @@ internal sealed class GpuVideoPresenter : IAsyncDisposable
     {
         _surface = surface;
         _interop = interop;
+        SupportsD3D11SharedTexture = interop.SupportedImageHandleTypes.Contains(KnownPlatformGraphicsExternalImageHandleTypes.D3D11TextureGlobalSharedHandle);
+        SupportsVulkanOpaqueFileDescriptor = interop.SupportedImageHandleTypes.Contains(KnownPlatformGraphicsExternalImageHandleTypes.VulkanOpaquePosixFileDescriptor);
     }
 
     /// <summary>
@@ -61,12 +65,12 @@ internal sealed class GpuVideoPresenter : IAsyncDisposable
     /// <summary>
     /// 是否支持 D3D11 共享纹理。
     /// </summary>
-    public bool SupportsD3D11SharedTexture => _interop.SupportedImageHandleTypes.Contains(KnownPlatformGraphicsExternalImageHandleTypes.D3D11TextureGlobalSharedHandle);
+    public bool SupportsD3D11SharedTexture { get; }
 
     /// <summary>
     /// 是否支持 Vulkan 不透明文件描述符。
     /// </summary>
-    public bool SupportsVulkanOpaqueFileDescriptor => _interop.SupportedImageHandleTypes.Contains(KnownPlatformGraphicsExternalImageHandleTypes.VulkanOpaquePosixFileDescriptor);
+    public bool SupportsVulkanOpaqueFileDescriptor { get; }
 
     /// <summary>
     /// 显示设备的适配器标识。
@@ -74,11 +78,13 @@ internal sealed class GpuVideoPresenter : IAsyncDisposable
     public byte[]? AdapterLuid => _interop.DeviceLuid;
 
     /// <summary>
-    /// 图像提交完成后才允许替换或释放导入资源。
+    /// 每个纹理的租约和导入资源保留到合成器完成对应的提交。
     /// </summary>
     public async Task PresentAsync(GpuVideoSurface surface)
     {
         await _submissionGate.WaitAsync();
+        nint? pending = null;
+        ICompositionImportedGpuImage? retired = null;
         try
         {
             if (_disposed)
@@ -88,17 +94,23 @@ internal sealed class GpuVideoPresenter : IAsyncDisposable
             if (!SupportsD3D11SharedTexture)
                 throw new NotSupportedException("The active Avalonia compositor cannot import D3D11 global shared handles.");
 
+            if (!_pending.Add(texture.SharedHandle))
+                throw new InvalidOperationException("GPU texture already in use.");
+            pending = texture.SharedHandle;
             if (_images.TryGetValue(texture.SharedHandle, out var entry) && entry.Image.IsLost)
             {
-                await RemoveImageAsync(texture.SharedHandle);
+                _images.Remove(texture.SharedHandle);
+                retired = entry.Image;
                 entry = default;
             }
             if (entry.Image is null)
             {
                 if (_images.Count >= MaximumCachedImages)
                 {
-                    var oldest = _images.Aggregate((left, right) => left.Value.Use < right.Value.Use ? left : right);
-                    await RemoveImageAsync(oldest.Key);
+                    var oldest = _images.Where(pair => !_pending.Contains(pair.Key))
+                        .Aggregate((left, right) => left.Value.Use < right.Value.Use ? left : right);
+                    _images.Remove(oldest.Key);
+                    retired = oldest.Value.Image;
                 }
                 var image = _interop.ImportImage(new PlatformHandle(texture.SharedHandle,
                     KnownPlatformGraphicsExternalImageHandleTypes.D3D11TextureGlobalSharedHandle),
@@ -115,19 +127,17 @@ internal sealed class GpuVideoPresenter : IAsyncDisposable
         }
         finally
         {
-            _submissionGate.Release();
+            // 提交前不能异步等待缓存淘汰，否则后来的帧可能先进入合成队列。
+            try
+            {
+                if (retired is not null) await retired.DisposeAsync();
+            }
+            finally
+            {
+                if (pending is { } handle) _pending.Remove(handle);
+                _submissionGate.Release();
+            }
         }
-    }
-
-    /// <summary>
-    /// 从缓存移除后释放图像，失败时也不会重复使用。
-    /// </summary>
-    private async ValueTask RemoveImageAsync(nint handle)
-    {
-        if (!_images.TryGetValue(handle, out var entry))
-            return;
-        _images.Remove(handle);
-        await entry.Image.DisposeAsync();
     }
 
     /// <summary>
@@ -135,12 +145,12 @@ internal sealed class GpuVideoPresenter : IAsyncDisposable
     /// </summary>
     public async ValueTask DisposeAsync()
     {
-        await _submissionGate.WaitAsync();
+        if (_disposed) return;
+        _disposed = true;
+        for (var i = 0; i < MaxPending; i++)
+            await _submissionGate.WaitAsync();
         try
         {
-            if (_disposed)
-                return;
-            _disposed = true;
             var errors = new List<Exception>();
             foreach (var image in _images.Values)
             {
@@ -167,7 +177,7 @@ internal sealed class GpuVideoPresenter : IAsyncDisposable
         }
         finally
         {
-            _submissionGate.Release();
+            _submissionGate.Release(MaxPending);
         }
     }
 }

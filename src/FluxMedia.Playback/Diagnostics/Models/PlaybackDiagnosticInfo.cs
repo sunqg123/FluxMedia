@@ -7,6 +7,9 @@ namespace FluxMedia.Playback;
 /// </summary>
 public sealed record PlaybackDiagnosticInfo
 {
+    /// <summary>音频设备超时后仍在等待原生调用返回的时长，没有遗留调用时为 null。</summary>
+    public TimeSpan? AudioRetiredFor { get; init; }
+
     /// <summary>
     /// 本次快照读取到的播放状态。
     /// </summary>
@@ -239,6 +242,12 @@ public sealed record PlaybackDiagnosticInfo
     {
         get; init;
     }
+
+    /// <summary>当前播放器的时间线版本，重新打开、定位或重建时更新。</summary>
+    public long TimelineVersion { get; init; }
+
+    /// <summary>本次音频位置的采样时间。当前时间线还没有输出时为空。</summary>
+    public DateTimeOffset? AudioSampledAt { get; init; }
 
     /// <summary>
     /// 音频时钟快照中的可听位置。

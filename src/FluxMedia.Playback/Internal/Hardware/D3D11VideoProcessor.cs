@@ -20,6 +20,14 @@ internal sealed unsafe class D3D11VideoProcessor : IDisposable
     /// 表面池上限。
     /// </summary>
     private const int SurfacePoolLimit = 4;
+    // 保留每路最常用的一张归还纹理，其他空闲纹理共用上限，不能跨 D3D 设备出租。
+    private const long ExtraIdleLimit = 128L * 1024 * 1024;
+    private static long _extraIdleBytes;
+    private readonly long _surfaceBytes;
+
+    // FFmpeg 通常轮换同一解码纹理数组的不同切片。输入视图绑定到纹理和处理器，不能跨代复用。
+    private readonly Dictionary<uint, ComPtr<ID3D11VideoProcessorInputView>> _inputs = new();
+    private D3DTexture2D* _inputTexture;
 
     /// <summary>
     /// 设备。
@@ -87,6 +95,7 @@ internal sealed unsafe class D3D11VideoProcessor : IDisposable
         {
             _videoDevice = device->QueryInterface<D3DVideoDevice>();
             _videoContext = deviceContext->QueryInterface<D3DVideoContext>();
+            _surfaceBytes = checked((long)width * height * 4);
             _width = width;
             _height = height;
 
@@ -127,26 +136,13 @@ internal sealed unsafe class D3D11VideoProcessor : IDisposable
         var surface = RentSurface();
         try
         {
-            surface.BeginWrite();
-            var inputDescription = new VideoProcessorInputViewDesc
+            var stream = new VideoProcessorStream
             {
-                FourCC = 0,
-                ViewDimension = VpivDimension.Texture2D,
-                Texture2D = new Tex2DVpiv(0, arraySlice)
+                Enable = new Bool32(true),
+                PInputSurface = GetInputView(inputTexture, arraySlice)
             };
-            ComPtr<ID3D11VideoProcessorInputView> inputView = default;
-            ThrowHResult(_videoDevice.CreateVideoProcessorInputView((ID3D11Resource*)inputTexture, _enumerator, &inputDescription, inputView.GetAddressOf()));
-            using (inputView)
-            {
-                var stream = new VideoProcessorStream
-                {
-                    Enable = new Bool32(true),
-                    PInputSurface = inputView
-                };
-                ThrowHResult(_videoContext.VideoProcessorBlt(_processor, surface.OutputView, 0, 1, &stream));
-                _deviceContext->Flush();
-            }
-
+            ThrowHResult(_videoContext.VideoProcessorBlt(_processor, surface.OutputView, 0, 1, &stream));
+            _deviceContext->Flush();
             surface.EndWrite();
             return new D3D11GpuFrameOwner(this, surface);
         }
@@ -165,6 +161,32 @@ internal sealed unsafe class D3D11VideoProcessor : IDisposable
         }
     }
 
+    private ID3D11VideoProcessorInputView* GetInputView(D3DTexture2D* texture, uint slice)
+    {
+        if (_inputTexture != texture)
+        {
+            ReleaseInputViews();
+            _inputTexture = texture;
+        }
+        if (_inputs.TryGetValue(slice, out var cached)) return cached.Handle;
+        var description = new VideoProcessorInputViewDesc
+        {
+            ViewDimension = VpivDimension.Texture2D,
+            Texture2D = new Tex2DVpiv(0, slice)
+        };
+        ComPtr<ID3D11VideoProcessorInputView> view = default;
+        ThrowHResult(_videoDevice.CreateVideoProcessorInputView((ID3D11Resource*)texture, _enumerator, &description, view.GetAddressOf()));
+        _inputs.Add(slice, view);
+        return view.Handle;
+    }
+
+    private void ReleaseInputViews()
+    {
+        foreach (var input in _inputs.Values) input.Dispose();
+        _inputs.Clear();
+        _inputTexture = null;
+    }
+
     /// <summary>
     /// 释放当前对象持有的资源。
     /// </summary>
@@ -176,8 +198,9 @@ internal sealed unsafe class D3D11VideoProcessor : IDisposable
                 return;
             _disposed = true;
             while (_available.Count > 0)
-                _available.Dequeue().Dispose();
+                TakeSurface().Dispose();
         }
+        ReleaseInputViews();
         _processor.Dispose();
         _enumerator.Dispose();
         _videoContext.Dispose();
@@ -191,13 +214,26 @@ internal sealed unsafe class D3D11VideoProcessor : IDisposable
     {
         lock (_surfaceSync)
         {
-            if (!_disposed && _available.Count < SurfacePoolLimit)
+            if (!_disposed && _available.Count < SurfacePoolLimit && (_available.Count == 0 || TryReserveExtra()))
             {
                 _available.Enqueue(surface);
                 return;
             }
             surface.Dispose();
         }
+    }
+
+    private bool TryReserveExtra()
+    {
+        if (Interlocked.Add(ref _extraIdleBytes, _surfaceBytes) <= ExtraIdleLimit) return true;
+        Interlocked.Add(ref _extraIdleBytes, -_surfaceBytes);
+        return false;
+    }
+
+    private D3D11SharedSurface TakeSurface()
+    {
+        if (_available.Count > 1) Interlocked.Add(ref _extraIdleBytes, -_surfaceBytes);
+        return _available.Dequeue();
     }
 
     /// <summary>
@@ -215,16 +251,26 @@ internal sealed unsafe class D3D11VideoProcessor : IDisposable
                 if (_available.Count == 0)
                     break;
 
-                surface = _available.Dequeue();
+                surface = TakeSurface();
             }
 
-            if (surface.TryResetForReuse())
+            if (surface.TryBeginReuse())
             {
                 return surface;
             }
 
             surface.Dispose();
         }
-        return new D3D11SharedSurface(_device, _videoDevice, _enumerator, _width, _height);
+        var created = new D3D11SharedSurface(_device, _videoDevice, _enumerator, _width, _height);
+        try
+        {
+            created.BeginWrite();
+            return created;
+        }
+        catch
+        {
+            created.Dispose();
+            throw;
+        }
     }
 }

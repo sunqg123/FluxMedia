@@ -1,3 +1,5 @@
+using System.Diagnostics;
+
 namespace FluxMedia.Playback.Internal;
 
 /// <summary>
@@ -39,26 +41,23 @@ internal sealed class PlaybackSeekController : IAsyncDisposable
     /// 保护待执行请求及处理任务。
     /// </summary>
     private readonly object _sync = new();
-    /// <summary>
-    /// 会话提供的实际跳转动作。
-    /// </summary>
-    private readonly Func<TimeSpan, bool, CancellationToken, Task<PlaybackResult>> _execute;
-    /// <summary>
-    /// 当前等待合并的请求。
-    /// </summary>
-    private SeekRequest? _pending;
-    /// <summary>
-    /// 合并请求共享的完成通知。
-    /// </summary>
-    private TaskCompletionSource<PlaybackResult>? _pendingCompletion;
-    /// <summary>
-    /// 唯一的后台调度任务。
-    /// </summary>
+    private readonly SemaphoreSlim _dispatch = new(1, 1);
+
+    // 相对步进必须等已提交的定位落地，再读取画面位置。取消尚未提交的旧拖动，保留之后到来的新请求。
+    public async ValueTask<PlaybackResult> RunExactAsync(Func<ValueTask<PlaybackResult>> command, CancellationToken token)
+    {
+        token.ThrowIfCancellationRequested();
+        CancelPending();
+        await _dispatch.WaitAsync(token).ConfigureAwait(false);
+        try { return await command().ConfigureAwait(false); }
+        finally { _dispatch.Release(); }
+    }
+
+    private readonly Func<List<SeekRequest>, CancellationToken, Task<PlaybackResult>> _execute;
+    private List<SeekRequest>? _pending;
+    private List<SeekRequest>? _waitingForGate;
+    private CancellationToken _lifetime;
     private Task? _processing;
-    /// <summary>
-    /// 执行中的目标与后续排队目标隔离。
-    /// </summary>
-    private bool _executing;
     /// <summary>
     /// 请求递增标识。
     /// </summary>
@@ -70,19 +69,15 @@ internal sealed class PlaybackSeekController : IAsyncDisposable
     /// <summary>
     /// 当前执行与合并策略所需的状态。
     /// </summary>
-    private PlaybackSeekState _operation = new();
+    private volatile PlaybackSeekState _operation = new();
+
+    public PlaybackSeekFrame? Active => _operation is { TotalElapsed: null } active ? active.Request : null;
 
     /// <summary>
-    /// 在请求锁内读取当前执行状态。
+    /// 已发布的不可变请求快照。
     /// </summary>
-    public PlaybackSeekState Operation
-    {
-        get
-        {
-            lock (_sync)
-                return _operation;
-        }
-    }
+    public PlaybackSeekState Operation => _operation;
+
     /// <summary>
     /// 下一次合并等待时间。
     /// </summary>
@@ -91,52 +86,34 @@ internal sealed class PlaybackSeekController : IAsyncDisposable
     /// <summary>
     /// 绑定实际跳转动作。
     /// </summary>
-    public PlaybackSeekController(Func<TimeSpan, bool, CancellationToken, Task<PlaybackResult>> execute)
+    public PlaybackSeekController(Func<List<SeekRequest>, CancellationToken, Task<PlaybackResult>> execute)
+        => _execute = execute;
+
+    public async Task<PlaybackResult> Enqueue(TimeSpan target, CancellationToken lifetime, CancellationToken caller)
     {
-        _execute = execute;
-    }
-    /// <summary>
-    /// 合并目标，并在入队时固定操作令牌，防止旧请求跨媒体执行。
-    /// </summary>
-    public Task<PlaybackResult> Enqueue(TimeSpan target, bool resumePlaying, CancellationToken operationToken)
-    {
-        operationToken.ThrowIfCancellationRequested();
+        lifetime.ThrowIfCancellationRequested();
+        var request = new SeekRequest(target, caller);
+        using var registration = caller.Register(request.Cancel);
         lock (_sync)
         {
-            if (_disposed)
-                throw new ObjectDisposedException(nameof(PlaybackSeekController));
-            var request = new SeekRequest(target, resumePlaying, ++_nextId, _pending?.FirstQueuedAt ?? DateTimeOffset.UtcNow, (_pending?.Count ?? 0) + 1, operationToken);
-            _pending = request;
-            _pendingCompletion ??= new TaskCompletionSource<PlaybackResult>(TaskCreationOptions.RunContinuationsAsynchronously);
-            var completion = _pendingCompletion.Task;
-            if (!_executing)
-            {
-                _operation = new PlaybackSeekState
-                {
-                    RequestId = request.Id,
-                    CoalescedRequestCount = request.Count,
-                };
-            }
+            if (_disposed) throw new ObjectDisposedException(nameof(PlaybackSeekController));
+            lifetime.ThrowIfCancellationRequested();
+            _lifetime = lifetime;
+            (_pending ??= new()).Add(request);
             _processing ??= Task.Run(ProcessAsync);
-            return completion;
         }
+        return await request.Completion.Task.ConfigureAwait(false);
     }
-    /// <summary>
-    /// 每次只执行一组最新目标，执行中的请求使用原操作令牌。
-    /// </summary>
+
     private async Task ProcessAsync()
     {
-        DateTimeOffset? lastStartedAt = null;
+        long? started = null;
         while (true)
         {
-            // 执行本身已经占用合并间隔时，直接处理最新目标。
-            var delay = lastStartedAt.HasValue
-                ? CoalesceDelay - (DateTimeOffset.UtcNow - lastStartedAt.Value)
-                : CoalesceDelay;
-            if (delay > TimeSpan.Zero)
-                await Task.Delay(delay).ConfigureAwait(false);
-            SeekRequest request;
-            TaskCompletionSource<PlaybackResult> completion;
+            var delay = CoalesceDelay - (started.HasValue ? PlaybackClock.ElapsedSince(started.Value) : TimeSpan.Zero);
+            if (delay > TimeSpan.Zero) await Task.Delay(delay).ConfigureAwait(false);
+            List<SeekRequest> batch;
+            CancellationToken token;
             lock (_sync)
             {
                 if (_pending is null)
@@ -144,56 +121,83 @@ internal sealed class PlaybackSeekController : IAsyncDisposable
                     _processing = null;
                     return;
                 }
-                request = _pending;
-                completion = _pendingCompletion!;
+                batch = _waitingForGate = _pending;
                 _pending = null;
-                _pendingCompletion = null;
-                _executing = true;
-                _operation = new PlaybackSeekState
-                {
-                    RequestId = request.Id,
-                    CoalescedRequestCount = request.Count,
-                };
+                token = _lifetime;
             }
-            lastStartedAt = DateTimeOffset.UtcNow;
             try
             {
-                request.Token.ThrowIfCancellationRequested();
-                completion.TrySetResult(await _execute(request.Target, request.ResumePlaying, request.Token).ConfigureAwait(false));
+                token.ThrowIfCancellationRequested();
+                if (batch.TrueForAll(item => item.Completion.Task.IsCompleted)) continue;
+                started = Stopwatch.GetTimestamp();
+                await _dispatch.WaitAsync(token).ConfigureAwait(false);
+                PlaybackResult result;
+                try { result = await _execute(batch, token).ConfigureAwait(false); }
+                finally { _dispatch.Release(); }
+                foreach (var item in batch) item.Completion.TrySetResult(result);
             }
-            catch (OperationCanceledException) { completion.TrySetCanceled(); }
-            catch (Exception exception) { completion.TrySetException(exception); }
-            finally
+            catch (OperationCanceledException)
             {
-                lock (_sync)
-                    _executing = false;
+                foreach (var item in batch) item.Completion.TrySetCanceled();
             }
+            catch (Exception error)
+            {
+                foreach (var item in batch) item.Completion.TrySetException(error);
+            }
+            finally { lock (_sync) _waitingForGate = null; }
         }
     }
-    /// <summary>
-    /// 取消尚未执行的请求；执行中的动作由其操作令牌取消。
-    /// </summary>
-    public void CancelPending(Exception exception)
+
+    // 与取消互斥。最后一个仍有效的目标生效，已经取消的请求不会覆盖前面的有效请求。
+    public PlaybackSeekFrame Begin(List<SeekRequest>? batch, TimeSpan exactTarget)
     {
         lock (_sync)
         {
-            if (exception is OperationCanceledException)
-                _pendingCompletion?.TrySetCanceled();
-            else
-                _pendingCompletion?.TrySetException(exception);
-            _pendingCompletion = null;
+            var target = exactTarget;
+            var count = 0;
+            if (batch is not null)
+            {
+                foreach (var item in batch)
+                    if (item.TryCommit()) { target = item.Target; count++; }
+                if (count == 0) throw new OperationCanceledException();
+            }
+            var seek = new PlaybackSeekFrame(++_nextId, target, batch is null);
+            _operation = new PlaybackSeekState
+            {
+                Request = seek,
+                CoalescedRequestCount = batch is null ? 1 : count
+            };
+            return seek;
+        }
+    }
+
+    public void CancelPending()
+    {
+        lock (_sync)
+        {
+            if (_pending is not null)
+                foreach (var request in _pending) request.Cancel();
+            if (_waitingForGate is not null)
+                foreach (var request in _waitingForGate) request.Cancel();
             _pending = null;
         }
     }
 
     /// <summary>
-    /// 新媒体重新开始请求合并。
+    /// 只用帧率设置初值，实际拖动后继续按响应耗时自适应。
     /// </summary>
+    public void SetFrameRate(double? fps)
+    {
+        if (!(fps > 0) || double.IsInfinity(fps.Value)) return;
+        var initial = Math.Clamp(1000 / fps.Value, MinSeekCoalesceDelay.TotalMilliseconds, MaxSeekCoalesceDelay.TotalMilliseconds);
+        Interlocked.Exchange(ref _adaptiveSeekCoalesceDelayTicks, TimeSpan.FromMilliseconds(initial).Ticks);
+    }
+
     public void Reset()
     {
         lock (_sync)
         {
-            CancelPending(new OperationCanceledException());
+            CancelPending();
             _operation = new PlaybackSeekState();
             Interlocked.Exchange(ref _adaptiveSeekCoalesceDelayTicks, SeekCoalesceDelay.Ticks);
         }
@@ -207,27 +211,11 @@ internal sealed class PlaybackSeekController : IAsyncDisposable
         lock (_sync)
         {
             _disposed = true;
-            CancelPending(new OperationCanceledException());
+            CancelPending();
             processing = _processing;
         }
         if (processing is not null)
             await processing.ConfigureAwait(false);
-    }
-
-    /// <summary>
-    /// 开始执行当前请求，重置恢复和调度依据。
-    /// </summary>
-    public void Begin()
-    {
-        lock (_sync)
-            _operation = _operation with
-            {
-                Path = PlaybackSeekPath.None,
-                DemuxerSeekElapsed = null,
-                TotalElapsed = null,
-                FirstFrameElapsed = null,
-                RecoveryAttempted = false
-            };
     }
 
     /// <summary>
@@ -243,16 +231,27 @@ internal sealed class PlaybackSeekController : IAsyncDisposable
             };
     }
 
+    // 等待核心首帧，不等待应用事件或 UI 提交。只有预滚仍在推进才延长观察。
+    public async Task<bool> WaitForFirstFrameAsync(Task? pipeline, CancellationToken token)
+    {
+        var request = Active;
+        if (pipeline is null || request is null) return false;
+        var receipt = await request.WaitAsync(pipeline, token).ConfigureAwait(false);
+        if (receipt is null) return false;
+        RecordFirstFrame(request.RequestId, receipt.Value);
+        return true;
+    }
+
     /// <summary>
     /// 只接收当前请求的首帧，避免覆盖后续请求。
     /// </summary>
-    public void RecordFirstFrame(long requestId, TimeSpan elapsed)
+    private void RecordFirstFrame(long requestId, SeekFrameReceipt receipt)
     {
         lock (_sync)
-            if (_operation.RequestId == requestId)
+            if (_operation.Request?.RequestId == requestId)
                 _operation = _operation with
                 {
-                    FirstFrameElapsed = elapsed
+                    Receipt = receipt
                 };
     }
 
@@ -271,15 +270,16 @@ internal sealed class PlaybackSeekController : IAsyncDisposable
     /// <summary>
     /// 使用本次执行耗时更新下一次合并间隔。
     /// </summary>
-    public void Complete(TimeSpan elapsed)
+    public void Complete(PlaybackSeekFrame seek)
     {
         lock (_sync)
         {
             _operation = _operation with
             {
-                TotalElapsed = elapsed
+                TotalElapsed = seek.Elapsed
             };
-            UpdateStrategy(_operation);
+            seek.ReleaseEpoch();
+            if (!seek.Exact) UpdateStrategy(_operation);
         }
     }
 

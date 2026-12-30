@@ -163,11 +163,7 @@ internal sealed unsafe class D3D11HardwareVideoContext : IDisposable
         }
         var owner = _processor.Convert(texture, arraySlice);
         var surface = new D3D11SharedTextureSurface(owner.SharedHandle, frame->width, frame->height, PixelFormat.Bgra32, AcquireKey: 1, ReleaseKey: 0);
-        return new VideoFrame(
-            format with
-            {
-                PixelFormat = PixelFormat.Bgra32
-            }, owner, surface, timestamp, sequence);
+        return new VideoFrame(format, owner, surface, timestamp, sequence);
     }
 
     /// <summary>

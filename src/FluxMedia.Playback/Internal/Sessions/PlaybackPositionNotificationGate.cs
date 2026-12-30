@@ -1,49 +1,47 @@
+using System.Diagnostics;
+
 namespace FluxMedia.Playback.Internal;
 
-/// <summary>
-/// 限制播放进度通知的发送频率。
-/// </summary>
-internal sealed class PlaybackPositionNotificationGate
+/// <summary>只为有订阅的播放创建通知定时器。它唤醒帧泵，不推进媒体时钟。</summary>
+internal sealed class PlaybackPositionNotificationGate(Func<bool> enabled, Action request) : IDisposable
 {
-    /// <summary>
-    /// 间隔。
-    /// </summary>
-    private readonly TimeSpan _interval;
+    private static readonly TimeSpan Interval = TimeSpan.FromMilliseconds(100);
+    private readonly object _sync = new();
+    private Timer? _timer;
+    private bool _disposed;
+    private long? _last;
 
-    /// <summary>
-    /// 最近已发布时刻。
-    /// </summary>
-    private DateTimeOffset? _lastPublishedAt;
-
-    /// <summary>
-    /// 初始化播放位置通知同步锁所需的状态和资源。
-    /// </summary>
-    public PlaybackPositionNotificationGate(TimeSpan interval)
+    public void UpdateSubscription()
     {
-        if (interval <= TimeSpan.Zero)
+        lock (_sync)
         {
-            throw new ArgumentOutOfRangeException(nameof(interval));
+            if (_disposed) return;
+            if (enabled()) _timer ??= new Timer(_ => request(), null, Interval, Interval);
+            else
+            {
+                _timer?.Dispose();
+                _timer = null;
+            }
         }
-
-        _interval = interval;
     }
 
-    /// <summary>
-    /// 判断是否到达下一次进度通知时间。
-    /// </summary>
-    public bool ShouldPublish(DateTimeOffset now)
+    // 仅当前帧泵写入；切源等待旧帧泵退出后才重置。
+    public bool ShouldPublish()
     {
-        if (_lastPublishedAt is not null && now - _lastPublishedAt.Value < _interval)
-        {
-            return false;
-        }
-
-        _lastPublishedAt = now;
+        if (_last.HasValue && PlaybackClock.ElapsedSince(_last.Value) < Interval) return false;
+        _last = Stopwatch.GetTimestamp();
         return true;
     }
 
-    /// <summary>
-    /// 清除通知时间，使下次进度立即发布。
-    /// </summary>
-    public void Reset() => _lastPublishedAt = null;
+    public void Reset() => _last = null;
+
+    public void Dispose()
+    {
+        lock (_sync)
+        {
+            _disposed = true;
+            _timer?.Dispose();
+            _timer = null;
+        }
+    }
 }

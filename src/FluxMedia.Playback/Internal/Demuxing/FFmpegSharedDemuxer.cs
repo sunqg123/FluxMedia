@@ -16,12 +16,12 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
     /// <summary>
     /// 本地文件扩展读前时可缓存的视频包总数。
     /// </summary>
-    private const int LocalVideoPacketLimit = 256;
+    private const int LocalVideoPacketLimit = 2048;
 
     /// <summary>
     /// 本地文件扩展读前时可缓存的音频包总数。
     /// </summary>
-    private const int LocalAudioPacketLimit = 512;
+    private const int LocalAudioPacketLimit = 1024;
 
     /// <summary>
     /// 本地视频压缩包的累计字节预算。
@@ -41,7 +41,15 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
     /// <summary>
     /// 读取预览是否暂停，直播录制继续拉流。
     /// </summary>
-    private readonly Func<bool> _isPreviewPaused;
+    private readonly IPlaybackTimeline _timeline;
+    private volatile bool _videoWaiting;
+    public void NotifyControlChanged() => NotifySpace();
+
+    public void VideoWaiting(bool waiting)
+    {
+        _videoWaiting = waiting;
+        if (waiting && !_timeline.Current.Started) NotifySpace();
+    }
 
     /// <summary>
     /// 恢复预览后由读包线程重新选择直播关键帧。
@@ -117,14 +125,36 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
     /// 是否已进入单次资源清理。
     /// </summary>
     private bool _resourcesDisposed;
+    private volatile bool _readingEnded;
+    private volatile bool _audioDisabled;
+
+    private readonly object _space = new();
+    private int _spaceVersion;
+
+    // 任一轨出队、Seek 或取消均可唤醒唯一的读包线程。版本号防止检查与等待之间丢通知。
+    private void NotifySpace()
+    {
+        lock (_space)
+        {
+            Interlocked.Increment(ref _spaceVersion);
+            Monitor.Pulse(_space);
+        }
+    }
+
+    public void DisableAudio()
+    {
+        _audioDisabled = true;
+        NotifySpace();
+        _audioPackets.Clear();
+    }
 
     /// <summary>
     /// 初始化 FFmpeg 共享解复用器所需的状态和资源。
     /// </summary>
-    public FFmpegSharedDemuxer(MediaSource source, PlaybackOptions options, Guid instanceId, TimeSpan startPosition, Func<bool> isPreviewPaused, int videoQueueCapacity = 4, int audioQueueCapacity = 24, bool deferPacketReading = false)
+    public FFmpegSharedDemuxer(MediaSource source, PlaybackOptions options, Guid instanceId, TimeSpan startPosition, IPlaybackTimeline timeline, int videoQueueCapacity = 4, int audioQueueCapacity = 24, bool deferPacketReading = false)
     {
         _source = source;
-        _isPreviewPaused = isPreviewPaused;
+        _timeline = timeline;
         _options = options;
         _instanceId = instanceId;
         _startPosition = startPosition;
@@ -143,9 +173,9 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
 
         var localFile = source.Kind == MediaSourceKind.File;
         _videoPackets = new FFmpegPacketQueue(videoQueueCapacity, requireKeyFrameAfterOverflow: _dropPacketsForLowLatency,
-            maxPacketCount: localFile ? LocalVideoPacketLimit : 0, packetBytesLimit: localFile ? LocalVideoPacketBytesLimit : 0);
+            maxPacketCount: localFile ? LocalVideoPacketLimit : 0, packetBytesLimit: localFile ? LocalVideoPacketBytesLimit : 0, onSpace: NotifySpace);
         _audioPackets = new FFmpegPacketQueue(audioQueueCapacity,
-            maxPacketCount: localFile ? LocalAudioPacketLimit : 0, packetBytesLimit: localFile ? LocalAudioPacketBytesLimit : 0);
+            maxPacketCount: localFile ? LocalAudioPacketLimit : 0, packetBytesLimit: localFile ? LocalAudioPacketBytesLimit : 0, onSpace: NotifySpace);
     }
 
     /// <summary>
@@ -182,6 +212,9 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
     /// <summary>
     /// 视频缓冲时长。
     /// </summary>
+    public PacketQueueDiagnosticInfo VideoQueueStatus => _videoPackets.Snapshot();
+    public PacketQueueDiagnosticInfo? AudioQueueStatus => AudioStream is null || _audioDisabled ? null : _audioPackets.Snapshot();
+
     public TimeSpan VideoBufferedDuration => _videoPackets.BufferedDuration;
 
     /// <summary>
@@ -224,6 +257,7 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
     {
         Interlocked.Increment(ref _packetGeneration);
         Volatile.Write(ref _resetLivePreview, 1);
+        NotifySpace();
     }
 
     /// <summary>
@@ -243,8 +277,8 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
         }
 
         _lifetimeCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        _ready = new TaskCompletionSource<bool>();
-        _demuxTask = Task.Run(() => DemuxLoop(_lifetimeCts.Token), CancellationToken.None);
+        _ready = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        _demuxTask = PlaybackWorkers.Start(() => DemuxLoop(_lifetimeCts.Token));
         return _demuxTask;
     }
 
@@ -286,6 +320,10 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
 
         var request = new DemuxSeekRequest(target);
         _seekRequests.Enqueue(request);
+        NotifySpace();
+        // EOF 与请求入队可能并发。读包线程退出后不再有消费者，改走重建。
+        if (_readingEnded)
+            CompletePendingSeekRequests(new InvalidOperationException("媒体已读完，需重建管线。"));
         var registration = cancellationToken.CanBeCanceled ? cancellationToken.Register(static state =>
             {
                 var seek = (DemuxSeekRequest)state!;
@@ -402,6 +440,7 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
     private void DemuxLoop(CancellationToken cancellationToken)
     {
         FFmpegNativeRuntime.EnsureInitialized();
+        using var wake = cancellationToken.Register(NotifySpace);
 
         AVFormatContext* formatContext = null;
         AVDictionary* dictionary = null;
@@ -439,12 +478,16 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
             _dropPacketsForLowLatency = IsLive && !segmentedInput && _options.Network.LowLatencyMode && timingMode == PlaybackTimingMode.RealtimeLowLatency;
             if (VideoStream is not null)
             {
-                _videoPackets.ConfigureTiming(VideoStream.TimeBase, EstimateVideoPacketDuration(VideoStream), VideoStream.StartTime);
+                _videoPackets.ConfigureTiming(VideoStream.TimeBase, EstimateVideoPacketDuration(VideoStream));
+                if (_source.Kind == MediaSourceKind.File)
+                    _videoPackets.ConfigureLocalBudget(true, VideoStream.CodecParameters->bit_rate);
             }
 
             if (AudioStream is not null)
             {
-                _audioPackets.ConfigureTiming(AudioStream.TimeBase, EstimateAudioPacketDuration(formatContext, AudioStream), AudioStream.StartTime);
+                _audioPackets.ConfigureTiming(AudioStream.TimeBase, EstimateAudioPacketDuration(formatContext, AudioStream));
+                if (_source.Kind == MediaSourceKind.File)
+                    _audioPackets.ConfigureLocalBudget(false, AudioStream.CodecParameters->bit_rate);
             }
 
             _ready?.TrySetResult(true);
@@ -466,7 +509,8 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
             {
                 throw new InvalidOperationException("FFmpeg packet allocation failed.");
             }
-            Func<bool> seekPending = () => !_seekRequests.IsEmpty;
+            // 中断本地文件的 av_read_frame 可能截断当前压缩包。网络读取仍允许主动中断。
+            Func<bool> seekPending = () => _source.Kind == MediaSourceKind.NetworkStream && !_seekRequests.IsEmpty;
             var interleavedFile = _source.Kind == MediaSourceKind.File && VideoStream is not null && AudioStream is not null;
             var waitForLiveKeyFrame = false;
             while (!_disposed && !cancellationToken.IsCancellationRequested)
@@ -540,10 +584,10 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
                         continue;
                     if (VideoStream is not null && packet->stream_index == VideoStream.StreamIndex)
                     {
-                        RoutePacketWithBackpressure(_videoPackets, interleavedFile ? _audioPackets : null,
+                        RoutePacketWithBackpressure(_videoPackets, interleavedFile && !_audioDisabled ? _audioPackets : null,
                             FFmpegPacketLease.Clone(packet, PacketGeneration), cancellationToken);
                     }
-                    else if (AudioStream is not null && packet->stream_index == AudioStream.StreamIndex)
+                    else if (!_audioDisabled && AudioStream is not null && packet->stream_index == AudioStream.StreamIndex)
                     {
                         RoutePacketWithBackpressure(_audioPackets, interleavedFile ? _videoPackets : null,
                             FFmpegPacketLease.Clone(packet, PacketGeneration), cancellationToken);
@@ -572,7 +616,8 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
         }
         finally
         {
-            CompletePendingSeekRequests(new OperationCanceledException("The demuxer has exited."));
+            _readingEnded = true;
+            CompletePendingSeekRequests(new InvalidOperationException("媒体读取已结束。"));
             _videoPackets.Complete();
             _audioPackets.Complete();
             if (packet != null)
@@ -598,7 +643,7 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
     {
         if (packet->stream_index == VideoStream?.StreamIndex || packet->stream_index == AudioStream?.StreamIndex)
             WriteRecordingPacket((nint)packet);
-        if (_isPreviewPaused())
+        if (_timeline.Current.HoldVideo)
             return false;
         if (Volatile.Read(ref _resetLivePreview) != 0 && Interlocked.Exchange(ref _resetLivePreview, 0) != 0)
         {
@@ -637,6 +682,9 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
             seekTarget += formatContext->start_time;
         var result = ffmpeg.av_seek_frame(formatContext, -1, seekTarget, ffmpeg.AVSEEK_FLAG_BACKWARD);
 
+        // 部分本地容器在首个视频关键帧之前没有向后索引，改查目标之后的首个关键帧。
+        if (result < 0 && _source.Kind == MediaSourceKind.File && VideoStream is not null)
+            result = ffmpeg.av_seek_frame(formatContext, -1, seekTarget, 0);
         FFmpegErrorHelper.ThrowIfError(result, "av_seek_frame");
         Interlocked.Increment(ref _packetGeneration);
     }
@@ -669,17 +717,49 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
 
         while (!_disposed && !cancellationToken.IsCancellationRequested)
         {
+            var version = Volatile.Read(ref _spaceVersion);
+            if (_audioDisabled && queue == _audioPackets)
+            {
+                packet.Dispose();
+                return false;
+            }
             // 另一轨缺包时使用预留容量，以便继续读取交错排列的媒体包。
-            var canReadAhead = !queue.HasReachedReadAheadTarget || (otherQueue is not null && !otherQueue.HasReachedReadAheadTarget);
+            var state = _timeline.Current;
+            var rate = state.Rate;
+            var canReadAhead = !queue.HasReachedReadAheadTarget(rate) ||
+                (otherQueue is not null && !otherQueue.HasReachedReadAheadTarget(rate));
             if (canReadAhead && queue.TryWriteOrderedWithoutDrop(packet))
+            {
+                if (_audioDisabled && queue == _audioPackets) _audioPackets.Clear();
                 return true;
-            if (!_seekRequests.IsEmpty || (IsLive && (_isPreviewPaused() || Volatile.Read(ref _resetLivePreview) != 0)))
+            }
+            if (!_seekRequests.IsEmpty || (IsLive && (_timeline.Current.HoldVideo || Volatile.Read(ref _resetLivePreview) != 0)))
             {
                 packet.Dispose();
                 return false;
             }
 
-            Thread.Sleep(2);
+            // 视频解码器在等包，音频又因等待首帧无法消费。只有这个闭环成立才允许先出声。
+            if (queue == _audioPackets && !state.Started && _videoWaiting && _videoPackets.Count == 0)
+            {
+                // 与 VideoReady 在同一把时钟锁下决定是否进入纯预览。预览队列永远不能直接恢复播放。
+                if (packet.Generation == PacketGeneration && _timeline.TryEnterPreview(state.Version))
+                {
+                    packet.Dispose();
+                    return false;
+                }
+                _timeline.InputBlocked(state.Version);
+            }
+
+            lock (_space)
+                if (_spaceVersion == version && !cancellationToken.IsCancellationRequested && !_disposed)
+                {
+                    queue.BeginWait(state.HoldVideo ? PacketQueueWaitReason.Paused
+                        : !state.Started ? PacketQueueWaitReason.Preparing
+                        : canReadAhead ? PacketQueueWaitReason.Capacity : PacketQueueWaitReason.ReadAhead);
+                    try { Monitor.Wait(_space); }
+                    finally { queue.EndWait(); }
+                }
         }
         packet.Dispose();
         return false;
@@ -722,7 +802,7 @@ internal sealed unsafe partial class FFmpegSharedDemuxer : IDisposable
     /// <summary>
     /// 计算媒体的原始起始时间。
     /// </summary>
-    private static TimeSpan MediaStartTime(AVFormatContext* formatContext, AVStream* stream)
+    internal static TimeSpan MediaStartTime(AVFormatContext* formatContext, AVStream* stream)
     {
         if (formatContext->start_time != ffmpeg.AV_NOPTS_VALUE)
         {

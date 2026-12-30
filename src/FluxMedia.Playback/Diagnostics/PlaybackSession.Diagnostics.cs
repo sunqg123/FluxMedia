@@ -26,7 +26,7 @@ internal sealed partial class PlaybackSession
             if (state is PlaybackState.Opening or PlaybackState.Stopping)
                 return null;
             var operation = Volatile.Read(ref _operationCts);
-            var synchronization = _resyncSignal.Snapshot();
+            var synchronization = _transport.Current;
             var pipeline = Volatile.Read(ref _pipeline);
             var source = CurrentSource;
             var info = CurrentMediaInfo;
@@ -37,9 +37,8 @@ internal sealed partial class PlaybackSession
 
             var rate = _rates.Snapshot;
             var seek = _seeking.Operation;
-            var seekFrame = Volatile.Read(ref _activeSeek);
             var clock = pipeline?.AudioClock;
-            var audio = clock?.IsRunning == true ? clock : null;
+            var audio = clock?.IsRunning == true && clock.Version == synchronization.Version && synchronization.FrameEpoch.IsCurrent ? clock : null;
             var timing = pipeline?.Demuxer.MediaInfo is null ? (PlaybackTimingMode?)null : pipeline.Demuxer.TimingMode;
             var position = CurrentTime;
             var videoBuffered = pipeline?.Demuxer.VideoBufferedDuration;
@@ -47,6 +46,7 @@ internal sealed partial class PlaybackSession
             var diagnostic = new PlaybackDiagnosticInfo
             {
                 State = state,
+                AudioRetiredFor = _audioLifetime.RetiredFor,
                 SourceKind = source?.Kind,
                 SourceUrl = source?.Uri,
                 FFmpegOpenOptions = source is null ? null : ReadFFmpegOptionsDescription(source, options),
@@ -77,8 +77,10 @@ internal sealed partial class PlaybackSession
                 AudioStreamIndex = pipeline?.Demuxer.AudioStream?.StreamIndex,
                 AudioSampleRate = info?.AudioSampleRate,
                 AudioChannels = info?.AudioChannels,
+                TimelineVersion = synchronization.Version,
+                AudioSampledAt = audio?.UpdatedAt,
                 AudioCurrentTime = audio?.PresentationTime,
-                VideoCurrentTime = position,
+                VideoCurrentTime = _transport.VideoPosition,
                 AudioOutputDeviceState = pipeline?.ReadAudioDeviceState(),
                 Health = new PlaybackHealthDiagnosticInfo
                 {
@@ -87,6 +89,8 @@ internal sealed partial class PlaybackSession
                     VideoBufferedDuration = videoBuffered,
                     AudioBufferedDuration = audio?.BufferedDuration,
                     AudioDeviceDelay = audio?.DeviceDelay,
+                    VideoPackets = pipeline?.Demuxer.VideoQueueStatus,
+                    AudioPackets = pipeline?.Demuxer.AudioQueueStatus,
                     CheckedAt = DateTimeOffset.UtcNow
                 },
                 Network = pipeline?.Demuxer.GetNetworkDiagnostic() ?? new PlaybackNetworkDiagnosticInfo
@@ -95,11 +99,10 @@ internal sealed partial class PlaybackSession
                     ReconnectEnabled = options.Network.ReconnectEnabled,
                     ConfiguredReconnectAttempts = options.Network.ReconnectEnabled ? options.NetworkReconnectAttempts : 0
                 },
-                LastSeek = ReadSeekDiagnostic(seek, seekFrame, state)
+                LastSeek = ReadSeekDiagnostic(seek, state)
             };
             if (IsDiagnosticContextCurrent(pipeline, source, info, options, operation, synchronization, state)
-                && disposed == IsDisposed && ReferenceEquals(seek, _seeking.Operation)
-                && ReferenceEquals(seekFrame, Volatile.Read(ref _activeSeek)))
+                && disposed == IsDisposed && ReferenceEquals(seek, _seeking.Operation))
                 return diagnostic;
         }
         return null;
@@ -125,9 +128,9 @@ internal sealed partial class PlaybackSession
     /// 校验已有操作范围和媒体身份，不等待播放命令锁。
     /// </summary>
     private bool IsDiagnosticContextCurrent(PlaybackPipeline? pipeline, MediaSource? source, MediaInfo? info,
-        PlaybackOptions options, CancellationTokenSource? operation, PlaybackResyncRequest synchronization, PlaybackState state)
+        PlaybackOptions options, CancellationTokenSource? operation, PlaybackSnapshot synchronization, PlaybackState state)
     {
-        return synchronization == _resyncSignal.Snapshot()
+        return ReferenceEquals(synchronization, _transport.Current)
             && ReferenceEquals(operation, Volatile.Read(ref _operationCts))
             && ReferenceEquals(pipeline, Volatile.Read(ref _pipeline))
             && ReferenceEquals(source, CurrentSource)
@@ -137,17 +140,17 @@ internal sealed partial class PlaybackSession
     }
 
     /// <summary>
-    /// 从本次捕获的执行状态和首帧任务读取跳转信息。
+    /// 定位结束后保留同一请求的目标、实际首帧与耗时。
     /// </summary>
-    private PlaybackSeekDiagnosticInfo ReadSeekDiagnostic(PlaybackSeekState operation, PlaybackSeekFrame? seek, PlaybackState state)
+    private PlaybackSeekDiagnosticInfo ReadSeekDiagnostic(PlaybackSeekState operation, PlaybackState state)
     {
-        var matching = seek?.RequestId == operation.RequestId;
-        var firstFrame = matching ? seek?.FirstFrame : null;
         return new PlaybackSeekDiagnosticInfo
         {
-            RequestId = operation.RequestId,
-            RequestedPosition = matching ? seek?.Target : null,
-            ActualPosition = firstFrame?.IsCompletedSuccessfully == true ? firstFrame.Result.Timestamp : null,
+            RequestId = operation.Request?.RequestId ?? 0,
+            RequestedPosition = operation.Request?.Target,
+            ActualPosition = operation.ActualPosition,
+            FirstFrameTimelineId = operation.Receipt?.TimelineId,
+            FirstFrameSequence = operation.Receipt?.Sequence,
             Path = operation.Path == PlaybackSeekPath.None ? null : operation.Path.ToString(),
             InProgress = state == PlaybackState.Seeking,
             CoalescedRequestCount = operation.CoalescedRequestCount,
@@ -156,7 +159,7 @@ internal sealed partial class PlaybackSession
             TotalElapsed = operation.TotalElapsed,
             FirstUiFrameElapsed = operation.FirstFrameElapsed,
             FirstUiRecoveryAttempted = operation.RecoveryAttempted,
-            StartedAt = matching ? seek?.StartedAt : null
+            StartedAt = operation.Request?.StartedAt
         };
     }
 
@@ -171,7 +174,7 @@ internal sealed partial class PlaybackSession
             if (state is PlaybackState.Opening or PlaybackState.Stopping)
                 return null;
             var operation = Volatile.Read(ref _operationCts);
-            var synchronization = _resyncSignal.Snapshot();
+            var synchronization = _transport.Current;
             var pipeline = Volatile.Read(ref _pipeline);
             var source = CurrentSource;
             var info = CurrentMediaInfo;

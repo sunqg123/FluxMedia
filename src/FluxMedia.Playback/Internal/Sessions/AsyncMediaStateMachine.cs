@@ -31,9 +31,8 @@ internal abstract class AsyncMediaStateMachine<TState> : IAsyncDisposable where 
     /// <summary>
     /// 初始化异步媒体状态状态机所需的状态和资源。
     /// </summary>
-    protected AsyncMediaStateMachine(TState initialState, string componentName)
+    protected AsyncMediaStateMachine(string componentName)
     {
-        State = initialState;
         ComponentName = componentName;
     }
 
@@ -53,10 +52,8 @@ internal abstract class AsyncMediaStateMachine<TState> : IAsyncDisposable where 
     /// <summary>
     /// 当前运行状态。
     /// </summary>
-    public TState State
-    {
-        get; private set;
-    }
+    public abstract TState State { get; }
+    protected abstract void CommitState(TState state);
 
     /// <summary>
     /// 是否已完成资源释放。
@@ -91,7 +88,7 @@ internal abstract class AsyncMediaStateMachine<TState> : IAsyncDisposable where 
                 throw new InvalidOperationException($"Invalid {ComponentName} state transition: {previous} -> {nextState}.");
             }
 
-            State = nextState;
+            CommitState(nextState);
             changed = true;
         }
         finally

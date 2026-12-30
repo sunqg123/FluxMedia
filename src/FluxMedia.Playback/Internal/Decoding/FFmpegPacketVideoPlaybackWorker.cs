@@ -1,11 +1,10 @@
+using System.Runtime.InteropServices;
 using FFmpeg.AutoGen;
 using FluxMedia.Core.Models;
 using FluxMedia.FFmpeg.Extensions;
 using FluxMedia.FFmpeg.Native;
 using FluxMedia.FFmpeg.Pipeline;
 using FluxMedia.Playback.Internal.Hardware;
-using System.Runtime.InteropServices;
-using CorePixelFormat = FluxMedia.Core.Models.PixelFormat;
 
 namespace FluxMedia.Playback.Internal;
 
@@ -30,11 +29,6 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
     private readonly VideoPlaybackWorkerCallbacks _callbacks;
 
     /// <summary>
-    /// 跳转预滚容差。
-    /// </summary>
-    private static readonly TimeSpan SeekPrerollTolerance = TimeSpan.FromMilliseconds(15);
-
-    /// <summary>
     /// 配置。
     /// </summary>
     private readonly PlaybackOptions _options;
@@ -43,6 +37,15 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
     /// 是否已释放资源。
     /// </summary>
     private volatile bool _disposed;
+    private bool _hardwareActive;
+    public bool HardwareFailed { get; private set; }
+
+    private void CheckDecoderResult(int result, string stage)
+    {
+        if (result < 0 && _hardwareActive && _options.VideoAcceleration == VideoAccelerationMode.Auto)
+            HardwareFailed = true;
+        FFmpegErrorHelper.ThrowIfError(result, stage);
+    }
 
     /// <summary>
     /// 退役时失效，阻止旧管线的帧继续显示。
@@ -53,12 +56,15 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
     /// 当前解码状态对应的跳转帧代次。
     /// </summary>
     private VideoFrameEpoch? _frameEpoch;
+    private readonly Action<bool> _videoWaiting;
 
     /// <summary>
     /// 绑定视频解码的上下文、输入、配置和回调。
     /// </summary>
-    public FFmpegPacketVideoPlaybackWorker(PlaybackWorkerContext context, FFmpegPacketInput input, PlaybackOptions options, VideoPlaybackWorkerCallbacks callbacks)
+    public FFmpegPacketVideoPlaybackWorker(PlaybackWorkerContext context, FFmpegPacketInput input, PlaybackOptions options,
+        VideoPlaybackWorkerCallbacks callbacks, Action<bool> videoWaiting)
     {
+        _videoWaiting = videoWaiting;
         _context = context ?? throw new ArgumentNullException(nameof(context));
         _input = input ?? throw new ArgumentNullException(nameof(input));
         _callbacks = callbacks ?? throw new ArgumentNullException(nameof(callbacks));
@@ -68,7 +74,8 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
     /// <summary>
     /// 在后台运行解码任务。
     /// </summary>
-    public Task RunAsync(CancellationToken cancellationToken) => Task.Run(() => DecodeLoop(cancellationToken), CancellationToken.None);
+    public Task RunAsync(CancellationToken cancellationToken) =>
+        PlaybackWorkers.Start(() => DecodeLoop(cancellationToken));
 
     /// <summary>
     /// 释放当前对象持有的资源。
@@ -77,20 +84,22 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
     {
         _disposed = true;
         _producerEpoch.Invalidate();
+        _context.Timeline.Wake();
     }
 
     /// <summary>
     /// 读取数据包并循环解码。
     /// </summary>
+    // netstandard2.1 尚未命名 MethodImplOptions.AggressiveOptimization (0x0200)。
+    // 长驻循环在首帧前编译，避免播放途中在解码线程同步执行 OSR。
+    [System.Runtime.CompilerServices.MethodImpl((System.Runtime.CompilerServices.MethodImplOptions)0x0200)]
     private void DecodeLoop(CancellationToken cancellationToken)
     {
-        var timingMode = _context.TimingMode;
+        using var wake = cancellationToken.Register(_context.Timeline.Wake);
         var failed = false;
 
         AVCodecContext* codecContext = null;
         AVFrame* frame = null;
-        AVFrame* softwareFrame = null;
-        SwsContext* swsContext = null;
         D3D11HardwareVideoContext? d3d11Hardware = null;
         VaapiHardwareVideoContext? vaapiHardware = null;
 
@@ -129,6 +138,7 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
             }
 
             FFmpegErrorHelper.ThrowIfError(codecOpenResult, "avcodec_open2");
+            _hardwareActive = d3d11Hardware is not null || vaapiHardware is not null;
             var firstPacket = true;
             var firstFrame = true;
 
@@ -138,44 +148,65 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
                 throw new InvalidOperationException("FFmpeg video frame allocation failed.");
             }
 
-            var width = Math.Max(codecContext->width, 1);
-            var height = Math.Max(codecContext->height, 1);
-            var sourcePixelFormat = AVPixelFormat.AV_PIX_FMT_NONE;
-            var sequence = 0L;
             var frameRate = FrameRateCalculator.FromRationalPair(_input.Stream.AverageFrameRate.num, _input.Stream.AverageFrameRate.den, _input.Stream.RealFrameRate.num, _input.Stream.RealFrameRate.den);
-            var fallbackFrameInterval = TimeSpan.FromSeconds(1d / Math.Max(frameRate, 25d));
-            var initialResync = _context.Resync();
+            var fallbackFrameInterval = TimeSpan.FromSeconds(1d / (frameRate > 0 ? frameRate : 25d));
+            var initialResync = _context.Current;
             var lastResyncVersion = initialResync.Version;
             _frameEpoch = initialResync.FrameEpoch;
-            var initialPosition = initialResync.Version > 0 ? initialResync.Position : _context.StartPosition;
-            TimeSpan? prerollDropUntil = initialPosition > TimeSpan.Zero ? initialPosition : null;
-            var scheduler = new PlaybackScheduler(timingMode, _context.PlaybackRate, () => _disposed || _context.Resync().Version != lastResyncVersion, _callbacks.AudioClock, _callbacks.BufferedDuration, _callbacks.BufferedPacketCount, minBufferDuration: _context.Source.Kind == MediaSourceKind.File ? TimeSpan.Zero : TimeSpan.FromMilliseconds(500), maxLowLatencyDelay: _options.Network.MaxNetworkFrameDelay);
-            var lastTimestamp = TimeSpan.Zero;
-            if (initialPosition > TimeSpan.Zero)
-                scheduler.Reset();
-            var wasPaused = false;
+            var scheduler = new PlaybackScheduler(_context, _callbacks,
+                _context.Source.Kind == MediaSourceKind.File ? TimeSpan.Zero : TimeSpan.FromMilliseconds(500),
+                _options.Network.MaxNetworkFrameDelay);
 
-            foreach (var packetLease in FFmpegPacketReader.ReadWithDrain(_input.Packets, () => _disposed, cancellationToken))
+            using var output = new VideoFrameOutput(_context, _callbacks, _options, _producerEpoch,
+                d3d11Hardware, vaapiHardware, frameRate, codecContext->width, codecContext->height, CheckDecoderResult);
+            Action flush = output.Flush;
+            var local = _context.Source.Kind == MediaSourceKind.File;
+            TimeSpan? videoEnd = null;
+            bool Deliver(AVFrame* picture, TimeSpan timestamp, TimeSpan duration, long publishedSequence, bool nextKnown)
+            {
+                var version = lastResyncVersion;
+                var action = ScheduleFrame(scheduler, timestamp, duration, nextKnown, version, flush, cancellationToken);
+                if (_disposed || cancellationToken.IsCancellationRequested || _context.Current.Version != version ||
+                    _frameEpoch?.IsCurrent != true) return false;
+                if (action == VideoFrameSchedulingAction.Drop) return true;
+
+                if (!local || duration <= TimeSpan.Zero || timestamp > TimeSpan.MaxValue - duration)
+                    videoEnd = null;
+                else
+                    videoEnd = timestamp + duration;
+                var snapshot = _context.Current;
+                if (snapshot.Version != version) return false;
+                if (!output.ShowOrDefer(picture, timestamp, publishedSequence, snapshot)) return true;
+                while (!_disposed && !cancellationToken.IsCancellationRequested)
+                {
+                    var state = _context.Current;
+                    if (state.Version != version || !_frameEpoch.IsCurrent) return false;
+                    if (!state.IsPaused) return true;
+                    _context.Timeline.Wait(state, cancellationToken);
+                }
+                return false;
+            }
+
+            using var selector = new VideoFrameSelector(_input.Stream.TimeBase, _input.Stream.StartTime,
+                fallbackFrameInterval, Deliver);
+            selector.Reset(initialResync);
+            foreach (var packetLease in FFmpegPacketReader.ReadWithDrain(_input.Packets, () => _disposed, cancellationToken,
+                waiting: _videoWaiting))
             {
                 using (packetLease)
                 {
-                    ApplyResyncIfNeeded(codecContext, frame, scheduler, ref sequence, ref lastTimestamp, ref lastResyncVersion, ref prerollDropUntil);
-                    while (!_disposed && _context.IsPaused() && !cancellationToken.IsCancellationRequested)
+                    while (!_disposed && !cancellationToken.IsCancellationRequested)
                     {
-                        wasPaused = true;
-                        ApplyResyncIfNeeded(codecContext, frame, scheduler, ref sequence, ref lastTimestamp, ref lastResyncVersion, ref prerollDropUntil);
-                        Thread.Sleep(20);
+                        var state = _context.Current;
+                        if (!state.HoldVideo) break;
+                        output.Flush();
+                        _context.Timeline.Wait(state, cancellationToken);
                     }
 
                     if (_disposed || cancellationToken.IsCancellationRequested)
                         break;
 
-                    if (wasPaused)
-                    {
-                        scheduler.ResetPresentationClock();
-                        wasPaused = false;
-                    }
-
+                    ApplyResyncIfNeeded(codecContext, frame, scheduler, selector, output, ref lastResyncVersion);
                     // 同步后只丢弃旧位置的包，保留新位置已经读到的关键包。
                     if (packetLease is not null && packetLease.Generation != _input.PacketGeneration())
                     {
@@ -193,21 +224,21 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
                         FluxEngine.Logger.Info(nameof(FFmpegPacketVideoPlaybackWorker),
                             $"SessionId={_context.InstanceId} Event=VideoFirstPacketSending Bytes={packetLease.Packet->size}");
                     }
-                    FFmpegErrorHelper.ThrowIfError(ffmpeg.avcodec_send_packet(codecContext, packetLease is null ? null : packetLease.Packet), "avcodec_send_packet");
+                    CheckDecoderResult(VideoDecodeBudget.Send(codecContext, packetLease is null ? null : packetLease.Packet), "avcodec_send_packet");
                     while (!_disposed && !cancellationToken.IsCancellationRequested)
                     {
-                        if (ApplyResyncIfNeeded(codecContext, frame, scheduler, ref sequence, ref lastTimestamp, ref lastResyncVersion, ref prerollDropUntil))
+                        if (ApplyResyncIfNeeded(codecContext, frame, scheduler, selector, output, ref lastResyncVersion))
                         {
                             break;
                         }
 
-                        var receive = ffmpeg.avcodec_receive_frame(codecContext, frame);
+                        var receive = VideoDecodeBudget.Receive(codecContext, frame);
                         if (receive == ffmpeg.AVERROR(ffmpeg.EAGAIN) || receive == ffmpeg.AVERROR_EOF)
                         {
                             break;
                         }
 
-                        FFmpegErrorHelper.ThrowIfError(receive, "avcodec_receive_frame");
+                        CheckDecoderResult(receive, "avcodec_receive_frame");
                         if (firstFrame)
                         {
                             firstFrame = false;
@@ -215,82 +246,21 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
                             FluxEngine.Logger.Info(nameof(FFmpegPacketVideoPlaybackWorker),
                                 $"SessionId={_context.InstanceId} Event=VideoFirstFrameDecoded Format={(AVPixelFormat)frame->format} Size={frame->width}x{frame->height}");
                         }
-                        var timestamp = TimestampFromFrame(frame, _input.Stream.TimeBase, _input.Stream.StartTime, sequence, fallbackFrameInterval, lastTimestamp);
-                        lastTimestamp = timestamp;
-                        if (ShouldDropPrerollFrame(timestamp, ref prerollDropUntil))
-                        {
-                            _frameEpoch?.AdvancePreroll();
-                            sequence++;
-                            ffmpeg.av_frame_unref(frame);
-                            continue;
-                        }
-
-                        VideoFrameSchedulingDecision scheduling = default;
-                        while (!_disposed && !cancellationToken.IsCancellationRequested)
-                        {
-                            if (_context.Resync().Version != lastResyncVersion)
-                                break;
-                            if (_context.IsPaused())
-                            {
-                                scheduler.ResetPresentationClock();
-                                Thread.Sleep(20);
-                                continue;
-                            }
-                            // 播放时钟：先同步呈现时间，再发布视频帧。
-                            scheduling = scheduler.ScheduleVideoFrame(timestamp, cancellationToken);
-                            if (scheduling.Action is not VideoFrameSchedulingAction.Buffer and not VideoFrameSchedulingAction.Wait)
-                            {
-                                break;
-                            }
-                        }
-
-                        if (_disposed || cancellationToken.IsCancellationRequested)
-                            break;
-
-                        // 等待旧画面时收到定位请求，立即刷新解码器，不能继续提交旧帧。
-                        if (ApplyResyncIfNeeded(codecContext, frame, scheduler, ref sequence, ref lastTimestamp, ref lastResyncVersion, ref prerollDropUntil))
-                        {
-                            break;
-                        }
-                        if (scheduling.Action == VideoFrameSchedulingAction.Drop)
-                        {
-                            sequence++;
-                            ffmpeg.av_frame_unref(frame);
-                            continue;
-                        }
-
-                        var publishedSequence = sequence++;
-                        VideoFrame? frameToPublish = null;
-                        var presentationFrame = frame;
-                        var isD3D11Frame = d3d11Hardware is not null && (AVPixelFormat)frame->format == AVPixelFormat.AV_PIX_FMT_D3D11;
-                        var isVaapiFrame = vaapiHardware?.IsHardwareFrame(frame) == true;
-                        if ((isD3D11Frame && !_callbacks.VideoCapabilities().SupportsD3D11SharedTexture) || isVaapiFrame)
-                        {
-                            presentationFrame = DownloadHardwareFrame(frame, ref softwareFrame);
-                        }
-
-                        if (d3d11Hardware is not null && presentationFrame == frame && (AVPixelFormat)frame->format == AVPixelFormat.AV_PIX_FMT_D3D11)
-                        {
-                            frameToPublish = TryConvertD3D11Frame(d3d11Hardware, frame, frameRate, timestamp, publishedSequence);
-                            if (frameToPublish is null)
-                            {
-                                presentationFrame = DownloadHardwareFrame(frame, ref softwareFrame);
-                            }
-                        }
-
-                        if (frameToPublish is null)
-                        {
-                            EnsureScaleContext(presentationFrame, ref width, ref height, ref sourcePixelFormat, ref swsContext);
-                            frameToPublish = CreateBgraFrame(presentationFrame, swsContext, width, height, frameRate, timestamp, publishedSequence);
-                        }
-
-                        PublishVideoFrame(ref frameToPublish);
-                        if (softwareFrame != null)
-                        {
-                            ffmpeg.av_frame_unref(softwareFrame);
-                        }
+                        var state = _context.Current;
+                        if (state.Version != lastResyncVersion || !selector.Push(frame, state, local && _callbacks.BufferedPacketCount() > 0)) break;
+                        ffmpeg.av_frame_unref(frame);
                     }
                 }
+            }
+            if (!_disposed && !cancellationToken.IsCancellationRequested &&
+                _context.Current.Version == lastResyncVersion && _frameEpoch.IsCurrent)
+                selector.Drain();
+            if (!cancellationToken.IsCancellationRequested) output.Flush();
+            if (!_disposed && !cancellationToken.IsCancellationRequested)
+            {
+                _context.Timeline.VideoEnded(lastResyncVersion);
+                // 排空解码器不表示最后一帧已播放完。沿用可唤醒的时钟等待，不占用命令锁。
+                if (videoEnd is { } end) WaitForVideoEnd(end, lastResyncVersion, cancellationToken);
             }
         }
         catch (OperationCanceledException)
@@ -304,8 +274,7 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
         }
         finally
         {
-            _frameEpoch?.MarkVideoReady();
-            var cleanupFailure = ReleaseDecoderResources(codecContext, frame, softwareFrame, swsContext, d3d11Hardware, vaapiHardware);
+            var cleanupFailure = ReleaseDecoderResources(codecContext, frame, d3d11Hardware, vaapiHardware);
             if (cleanupFailure is not null)
             {
                 if (!failed)
@@ -314,6 +283,57 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
                     $"SessionId={_context.InstanceId} Event=VideoCleanupFailed", cleanupFailure);
             }
         }
+    }
+
+    private void WaitForVideoEnd(TimeSpan end, long version, CancellationToken token)
+    {
+        while (!_disposed && !token.IsCancellationRequested)
+        {
+            var state = _context.Current;
+            if (state.Version != version || !state.FrameEpoch.IsCurrent) return;
+            var remaining = end - _context.Timeline.Read(out _);
+            if (remaining <= TimeSpan.Zero) return;
+            var wait = state.IsPaused ? Timeout.Infinite :
+                (int)Math.Min(int.MaxValue, Math.Ceiling(remaining.TotalMilliseconds / state.Rate));
+            _context.Timeline.Wait(state, token, wait);
+        }
+    }
+
+    private VideoFrameSchedulingAction ScheduleFrame(PlaybackScheduler scheduler, TimeSpan timestamp, TimeSpan duration,
+        bool nextKnown, long version, Action flushDeferred, CancellationToken token)
+    {
+        var reported = false;
+        while (!_disposed && !token.IsCancellationRequested)
+        {
+            var state = _context.Current;
+            if (state.Version != version) break;
+            if (state.HoldVideo)
+            {
+                flushDeferred();
+                _context.Timeline.Wait(state, token);
+                continue;
+            }
+            if (!state.Started || (!reported && _context.IsLive))
+            {
+                if (!state.IsPaused && !state.Started && scheduler.NeedsBuffer())
+                {
+                    _context.Timeline.Wait(state, token, 20);
+                    continue;
+                }
+                var prepare = _context.HasAudioOutput && _context.TimingMode != PlaybackTimingMode.RealtimeLowLatency;
+                _context.Timeline.VideoReady(version, timestamp, _context.IsLive, prepare ? _context.AudioPrerollMs : 0);
+                reported = true;
+                continue;
+            }
+            // 普通时间定位可用首张画面作片头预览，时间仍由目标位置推进。
+            if (state.IsPaused || (state.State == PlaybackState.Seeking && !state.FrameEpoch.IsVideoReady))
+                return VideoFrameSchedulingAction.Present;
+            var distance = timestamp - _context.Timeline.Read(out _);
+            var action = scheduler.Decide(distance, duration, nextKnown, state.Rate, out var waitMs);
+            if (action != VideoFrameSchedulingAction.Wait) return action;
+            _context.Timeline.Wait(state, token, waitMs);
+        }
+        return VideoFrameSchedulingAction.Drop;
     }
 
     /// <summary>
@@ -358,105 +378,14 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
     }
 
     /// <summary>
-    /// 复用下载目标，将硬件帧复制到系统内存。
-    /// </summary>
-    private static AVFrame* DownloadHardwareFrame(AVFrame* frame, ref AVFrame* softwareFrame)
-    {
-        if (softwareFrame == null)
-        {
-            softwareFrame = ffmpeg.av_frame_alloc();
-        }
-        if (softwareFrame == null)
-        {
-            throw new InvalidOperationException("FFmpeg failed to allocate a hardware-frame download target.");
-        }
-
-        ffmpeg.av_frame_unref(softwareFrame);
-        FFmpegErrorHelper.ThrowIfError(ffmpeg.av_hwframe_transfer_data(softwareFrame, frame, 0), "av_hwframe_transfer_data");
-        return softwareFrame;
-    }
-
-    /// <summary>
-    /// 尝试创建共享纹理帧，自动模式失败时交回 CPU 路径。
-    /// </summary>
-    private VideoFrame? TryConvertD3D11Frame(D3D11HardwareVideoContext d3d11Hardware, AVFrame* frame,
-        double frameRate, TimeSpan timestamp, long publishedSequence)
-    {
-        try
-        {
-            return d3d11Hardware.ConvertFrame(frame, new VideoFormat(frame->width, frame->height, frameRate <= 0 ? 25 : frameRate, CorePixelFormat.Nv12), timestamp, publishedSequence);
-        }
-        catch (Exception) when (_options.VideoAcceleration == VideoAccelerationMode.Auto)
-        {
-            return null;
-        }
-    }
-
-    /// <summary>
-    /// 转换为 BGRA 帧，转换失败时归还缓冲。
-    /// </summary>
-    private static VideoFrame CreateBgraFrame(AVFrame* presentationFrame, SwsContext* swsContext,
-        int width, int height, double frameRate, TimeSpan timestamp, long publishedSequence)
-    {
-        var destinationStride = checked(width * 4);
-        var frameLength = checked(height * destinationStride);
-        var frameOwner = VideoFramePool.Rent(frameLength);
-        try
-        {
-            fixed (byte* target = frameOwner.Memory.Span)
-            {
-                byte_ptrArray4 destinationData = default;
-                int_array4 destinationLinesize = default;
-                destinationData[0] = target;
-                destinationLinesize[0] = destinationStride;
-                var scaledRows = ffmpeg.sws_scale(swsContext, presentationFrame->data, presentationFrame->linesize, 0, height, destinationData, destinationLinesize);
-                if (scaledRows != height)
-                {
-                    throw new InvalidOperationException($"Video pixel conversion returned {scaledRows} rows; expected {height}.");
-                }
-            }
-        }
-        catch
-        {
-            frameOwner.Release();
-            throw;
-        }
-
-        return new VideoFrame(new VideoFormat(width, height, frameRate <= 0 ? 25 : frameRate, CorePixelFormat.Bgra32), frameOwner, frameLength, timestamp, publishedSequence, destinationStride);
-    }
-
-    /// <summary>
-    /// 交付后移交帧所有权，交付失败时释放。
-    /// </summary>
-    private void PublishVideoFrame(ref VideoFrame? frameToPublish)
-    {
-        try
-        {
-            frameToPublish!.BindEpoch(_frameEpoch, _producerEpoch);
-            _callbacks.FrameReady(frameToPublish);
-            frameToPublish = null;
-            if (_frameEpoch is { IsVideoReady: false } epoch)
-                epoch.MarkVideoReady();
-        }
-        finally
-        {
-            frameToPublish?.Dispose();
-        }
-    }
-
-    /// <summary>
     /// 按原有顺序释放资源，汇总硬件上下文清理错误。
     /// </summary>
     private AggregateException? ReleaseDecoderResources(AVCodecContext* codecContext, AVFrame* frame,
-        AVFrame* softwareFrame, SwsContext* swsContext, D3D11HardwareVideoContext? d3d11Hardware, VaapiHardwareVideoContext? vaapiHardware)
+        D3D11HardwareVideoContext? d3d11Hardware, VaapiHardwareVideoContext? vaapiHardware)
     {
         var cleanupErrors = new List<Exception>();
-        if (swsContext != null)
-            ffmpeg.sws_freeContext(swsContext);
         Release(() => d3d11Hardware?.Dispose());
         Release(() => vaapiHardware?.Dispose());
-        if (softwareFrame != null)
-            ffmpeg.av_frame_free(&softwareFrame);
         if (frame != null)
             ffmpeg.av_frame_free(&frame);
         if (codecContext != null)
@@ -480,93 +409,18 @@ internal sealed unsafe class FFmpegPacketVideoPlaybackWorker : IDisposable
     /// <summary>
     /// 发现新的同步请求时重置解码状态。
     /// </summary>
-    private bool ApplyResyncIfNeeded(AVCodecContext* codecContext, AVFrame* frame, PlaybackScheduler scheduler, ref long sequence, ref TimeSpan lastTimestamp, ref long lastResyncVersion, ref TimeSpan? prerollDropUntil)
+    private bool ApplyResyncIfNeeded(AVCodecContext* codecContext, AVFrame* frame, PlaybackScheduler scheduler,
+        VideoFrameSelector selector, VideoFrameOutput output, ref long lastResyncVersion)
     {
-        var request = _context.Resync();
-        if (request.Version == lastResyncVersion)
-        {
-            return false;
-        }
-
-        lastResyncVersion = request.Version;
-        _frameEpoch = request.FrameEpoch;
+        var state = _context.Current;
+        if (state.Version == lastResyncVersion) return false;
+        lastResyncVersion = state.Version;
+        _frameEpoch = state.FrameEpoch;
+        selector.Reset(state);
+        output.DiscardPending();
         ffmpeg.avcodec_flush_buffers(codecContext);
-        if (frame != null)
-        {
-            ffmpeg.av_frame_unref(frame);
-        }
-
+        ffmpeg.av_frame_unref(frame);
         scheduler.Reset();
-        sequence = 0;
-        lastTimestamp = request.Position;
-        prerollDropUntil = request.Position;
         return true;
-    }
-
-    /// <summary>
-    /// 判断是否应丢弃目标时间之前的预滚帧。
-    /// </summary>
-    private static bool ShouldDropPrerollFrame(TimeSpan timestamp, ref TimeSpan? prerollDropUntil)
-    {
-        var target = prerollDropUntil;
-        if (target is null)
-        {
-            return false;
-        }
-
-        if (timestamp + SeekPrerollTolerance < target.Value)
-        {
-            return true;
-        }
-
-        prerollDropUntil = null;
-        return false;
-    }
-
-    /// <summary>
-    /// 计算视频帧时间，异常时使用备用时间。
-    /// </summary>
-    private static TimeSpan TimestampFromFrame(AVFrame* frame, AVRational timeBase, TimeSpan timestampOrigin, long sequence, TimeSpan fallbackFrameInterval, TimeSpan lastTimestamp)
-    {
-        if (timeBase.TryGetMediaTime(frame->best_effort_timestamp, timestampOrigin, out var timestamp))
-        {
-            return timestamp;
-        }
-
-        return sequence == 0 ? TimeSpan.Zero : lastTimestamp + fallbackFrameInterval;
-    }
-
-    /// <summary>
-    /// 按当前像素格式创建或更新缩放上下文。
-    /// </summary>
-    private static void EnsureScaleContext(AVFrame* frame, ref int width, ref int height, ref AVPixelFormat sourcePixelFormat, ref SwsContext* swsContext)
-    {
-        if (frame->format < 0)
-        {
-            throw new InvalidOperationException("Decoded video frame has an invalid pixel format.");
-        }
-
-        var frameWidth = frame->width > 0 ? frame->width : width;
-        var frameHeight = frame->height > 0 ? frame->height : height;
-        var framePixelFormat = (AVPixelFormat)frame->format;
-        if (swsContext != null && frameWidth == width && frameHeight == height && framePixelFormat == sourcePixelFormat)
-        {
-            return;
-        }
-
-        if (swsContext != null)
-        {
-            ffmpeg.sws_freeContext(swsContext);
-            swsContext = null;
-        }
-
-        width = frameWidth;
-        height = frameHeight;
-        sourcePixelFormat = framePixelFormat;
-        swsContext = ffmpeg.sws_getContext(width, height, sourcePixelFormat, width, height, AVPixelFormat.AV_PIX_FMT_BGRA, (int)SwsFlags.SWS_BILINEAR, null, null, null);
-        if (swsContext == null)
-        {
-            throw new InvalidOperationException("Video pixel format conversion context creation failed.");
-        }
     }
 }

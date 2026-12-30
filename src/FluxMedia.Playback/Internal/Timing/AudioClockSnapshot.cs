@@ -1,7 +1,7 @@
 namespace FluxMedia.Playback.Internal;
 
 /// <summary>
-/// 视频同步所需的音频时钟事实。
+/// 仅供诊断使用的设备播放位置估算。
 /// </summary>
 internal sealed record AudioClockSnapshot
 {
@@ -9,6 +9,8 @@ internal sealed record AudioClockSnapshot
     /// 暂停、跳转和退出时共用的不可用时钟。
     /// </summary>
     public static AudioClockSnapshot Unavailable { get; } = new();
+
+    public long Version { get; init; }
 
     /// <summary>
     /// 音频时钟当前是否可用于同步。

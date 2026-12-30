@@ -11,7 +11,7 @@ internal static class FFmpegPacketReader
     /// 仅在正常 EOF 后返回空包；取消或读取失败时直接退出。
     /// </summary>
     public static IEnumerable<FFmpegPacketLease?> ReadWithDrain(ChannelReader<FFmpegPacketLease> packets, Func<bool> isDisposed, CancellationToken cancellationToken,
-        Action? serviceControl = null, Func<Task>? controlSignal = null)
+        Action? serviceControl = null, Func<Task>? controlSignal = null, Action<bool>? waiting = null)
     {
         Task<bool>? reading = null;
         while (!isDisposed() && !cancellationToken.IsCancellationRequested)
@@ -27,7 +27,12 @@ internal static class FFmpegPacketReader
                 if (Task.WhenAny(reading, signal).GetAwaiter().GetResult() != reading)
                     continue;
             }
-            if (!reading.GetAwaiter().GetResult())
+            var pending = waiting is not null && !reading.IsCompleted;
+            if (pending) waiting!(true);
+            bool available;
+            try { available = reading.GetAwaiter().GetResult(); }
+            finally { if (pending) waiting!(false); }
+            if (!available)
             {
                 if (!isDisposed() && !cancellationToken.IsCancellationRequested)
                     yield return null;

@@ -370,32 +370,36 @@ internal sealed class PlaybackRateController
     /// <summary>
     /// 阻止后续提交，调用方在管线锁外等待已有提交。
     /// </summary>
-    public Task<PlaybackResult> Suspend(bool discardPending)
+    public Task<PlaybackResult> Suspend(out long? pendingId, bool defer = false)
     {
         Task<PlaybackResult> completion;
-        string? rejection = null;
-        long? rejectedRequestId = null;
         lock (_sync)
         {
             _suspensions++;
-            if (_pending is not null)
-            {
-                if (discardPending)
-                {
-                    FinishLocked(_pending, PlaybackResult.Failure(PlaybackError.OperationCanceled, "Seek 已作废未提交的倍速请求。"));
-                    rejection = "Seek 已作废未提交的倍速请求。";
-                    rejectedRequestId = _pending.Id;
-                    _pending = null;
-                }
-                else
-                    DeferLocked(_pending);
-            }
-            RefreshLocked(rejection is null ? null : "Abandoned", rejection, requestId: rejectedRequestId);
+            pendingId = _pending?.Id;
+            if (defer && _pending is not null) DeferLocked(_pending);
+            RefreshLocked();
             completion = _committing?.Completion.Task ?? Task.FromResult(PlaybackResult.Success());
             SignalLocked();
         }
         Notify();
         return completion;
+    }
+
+    // 在定位真正提交后才清除之前的请求。等待管线锁期间取消的定位不能改变倍速。
+    public void DiscardBeforeSeek(long? pendingId)
+    {
+        if (pendingId is null) return;
+        const string reason = "Seek 已作废未提交的倍速请求。";
+        lock (_sync)
+        {
+            if (_pending is null || _pending.Id != pendingId) return;
+            FinishLocked(_pending, PlaybackResult.Failure(PlaybackError.OperationCanceled, reason));
+            _pending = null;
+            RefreshLocked("Abandoned", reason, requestId: pendingId);
+            SignalLocked();
+        }
+        Notify();
     }
 
     /// <summary>

@@ -5,6 +5,11 @@ namespace FluxMedia.Playback;
 /// </summary>
 public sealed record PlaybackSeekDiagnosticInfo
 {
+    /// <summary>目标首帧的时间线编号，供显示层等待实际提交。</summary>
+    public long? FirstFrameTimelineId { get; init; }
+    /// <summary>该时间线内的解码序号。</summary>
+    public long? FirstFrameSequence { get; init; }
+
     /// <summary>
     /// 请求标识。
     /// </summary>

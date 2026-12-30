@@ -5,13 +5,9 @@ namespace FluxMedia.Playback.Internal;
 /// </summary>
 internal sealed record PlaybackSeekState
 {
-    /// <summary>
-    /// 执行中的跳转标识。
-    /// </summary>
-    public long RequestId
-    {
-        get; init;
-    }
+    public PlaybackSeekFrame? Request { get; init; }
+    public SeekFrameReceipt? Receipt { get; init; }
+    public TimeSpan? ActualPosition => Receipt?.Timestamp;
 
     /// <summary>
     /// 调整合并间隔所需的请求数量。
@@ -48,10 +44,7 @@ internal sealed record PlaybackSeekState
     /// <summary>
     /// 自适应恢复策略使用的首帧等待时间。
     /// </summary>
-    public TimeSpan? FirstFrameElapsed
-    {
-        get; init;
-    }
+    public TimeSpan? FirstFrameElapsed => Receipt?.Elapsed;
 
     /// <summary>
     /// 是否已经尝试过首帧恢复。

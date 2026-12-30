@@ -17,6 +17,15 @@ internal sealed partial class OpenALPlaybackOutput
             /// </summary>
             private const string LibraryName = "libopenal.so.1";
 
+            [DllImport(LibraryName, EntryPoint = "alIsExtensionPresent", CharSet = CharSet.Ansi)]
+            internal static extern byte HasExtension(string name);
+            [DllImport(LibraryName, EntryPoint = "alGetProcAddress", CharSet = CharSet.Ansi)]
+            internal static extern IntPtr GetProc(string name);
+            [DllImport(LibraryName, EntryPoint = "alcIsExtensionPresent", CharSet = CharSet.Ansi)]
+            internal static extern byte HasDeviceExtension(IntPtr device, string name);
+            [DllImport(LibraryName, EntryPoint = "alcGetProcAddress", CharSet = CharSet.Ansi)]
+            internal static extern IntPtr GetDeviceProc(IntPtr device, string name);
+
             /// <summary>
             /// 调用 OpenAL 打开音频设备。
             /// </summary>
@@ -90,7 +99,7 @@ internal sealed partial class OpenALPlaybackOutput
             /// <summary>
             /// 将 PCM 数据上传到 OpenAL 缓冲区。
             /// </summary>
-            [DllImport(LibraryName, EntryPoint = "alBufferData")] internal static extern void AlBufferData(uint buffer, int format, byte[] data, int size, int frequency);
+            [DllImport(LibraryName, EntryPoint = "alBufferData")] internal static extern void AlBufferData(uint buffer, int format, IntPtr data, int size, int frequency);
 
             /// <summary>
             /// 将缓冲区加入 OpenAL 音频源队列。

@@ -17,14 +17,11 @@ internal sealed partial class PlaybackPipeline : IAsyncDisposable
     /// 本次运行的播放配置。
     /// </summary>
     private readonly PlaybackOptions _options;
+    private readonly bool _forceSoftware;
     /// <summary>
     /// 所属播放器标识。
     /// </summary>
     private readonly Guid _instanceId;
-    /// <summary>
-    /// 本次管线的开始位置。
-    /// </summary>
-    private readonly TimeSpan _startPosition;
     /// <summary>
     /// 当前管线的控制及通知回调。
     /// </summary>
@@ -49,6 +46,9 @@ internal sealed partial class PlaybackPipeline : IAsyncDisposable
     /// 音频解码器。
     /// </summary>
     private FFmpegPacketAudioPlaybackWorker? _audio;
+    private volatile bool _audioFailed;
+    private readonly PlaybackAudioLifetime _audioLifetime;
+    private bool _audioStarted;
     /// <summary>
     /// 管线独占的音频设备。
     /// </summary>
@@ -91,18 +91,19 @@ internal sealed partial class PlaybackPipeline : IAsyncDisposable
     /// <summary>
     /// 创建独立管线，打开、重播、跳转重建和重连均使用此入口。
     /// </summary>
-    public PlaybackPipeline(MediaSource source, PlaybackOptions options, Guid instanceId, TimeSpan position, PlaybackVideoFrameHub output, PlaybackPipelineCallbacks callbacks, CancellationToken operationToken, PlaybackRateController rates)
+    public PlaybackPipeline(MediaSource source, PlaybackOptions options, Guid instanceId, TimeSpan position, PlaybackVideoFrameHub output, PlaybackPipelineCallbacks callbacks, CancellationToken operationToken, PlaybackRateController rates, bool forceSoftware, PlaybackAudioLifetime audioLifetime)
     {
         _source = source;
         _options = options;
+        _forceSoftware = forceSoftware;
         _instanceId = instanceId;
-        _startPosition = position;
         _callbacks = callbacks;
+        _audioLifetime = audioLifetime;
         _rates = rates;
-        RateGeneration = rates.BindPipeline(callbacks.Resync().Version);
+        RateGeneration = rates.BindPipeline(callbacks.Timeline.Current.Version);
         _lifetime = CancellationTokenSource.CreateLinkedTokenSource(operationToken);
-        _frames = new PlaybackFramePump(output, callbacks.PublishFrame);
-        Demuxer = new FFmpegSharedDemuxer(source, options, instanceId, position, callbacks.IsPaused, deferPacketReading: true);
+        _frames = new PlaybackFramePump(output, callbacks.PublishFrame, callbacks.NotifyProgress, callbacks.AcceptPendingSeek);
+        Demuxer = new FFmpegSharedDemuxer(source, options, instanceId, position, callbacks.Timeline, deferPacketReading: true);
     }
     /// <summary>
     /// 当前管线的包分发及录制入口。
@@ -128,14 +129,16 @@ internal sealed partial class PlaybackPipeline : IAsyncDisposable
     /// </summary>
     public bool HasControlFailure => Volatile.Read(ref _controlFailure) is not null;
     /// <summary>
-    /// 当前音频线程提供的同步时钟。
+    /// 当前音频线程的设备诊断快照。
     /// </summary>
-    public AudioClockSnapshot? AudioClock => _audio?.Clock;
+    public bool HardwareFailed => _video?.HardwareFailed == true;
+
+    public AudioClockSnapshot? AudioClock => _audioFailed ? null : _audio?.Clock;
 
     /// <summary>
     /// 当前音频设备是否可用。
     /// </summary>
-    public bool AudioOutputAvailable => _audioOutput?.IsAvailable == true;
+    public bool AudioOutputAvailable => !_audioFailed && _audioOutput?.IsAvailable == true;
 
     /// <summary>
     /// 打开一次媒体并停留在读包闸门，避免再次打开本地文件。
@@ -168,19 +171,26 @@ internal sealed partial class PlaybackPipeline : IAsyncDisposable
         var workerContext = new PlaybackWorkerContext(
             source: _source,
             instanceId: _instanceId,
-            startPosition: _startPosition,
             isLive: Demuxer.IsLive,
             timingMode: Demuxer.TimingMode,
-            isPaused: _callbacks.IsPaused,
-            playbackRate: _callbacks.PlaybackRate,
-            resync: _callbacks.Resync);
-        Func<long> packetGeneration = () => Demuxer.PacketGeneration;
+            timeline: _callbacks.Timeline);
+        var demuxer = Demuxer;
+        Func<long> packetGeneration = () => demuxer.PacketGeneration;
         FFmpegPacketConsumer? packetConsumed = Demuxer.IsLive ? null : Demuxer.WriteRecordingPacket;
 
         if (Demuxer.AudioStream is not null)
         {
-            _audioOutput = AudioOutputDeviceFactory.Create(_instanceId);
-            var audioInput = new FFmpegPacketInput(Demuxer.AudioStream, Demuxer.AudioPackets, packetGeneration);
+            _audioOutput = _audioLifetime.Create(_instanceId);
+            if (_audioOutput is null)
+            {
+                Demuxer.DisableAudio();
+                _rates.SetAudioTrack(RateGeneration, false);
+            }
+        }
+        if (_audioOutput is not null && Demuxer.AudioStream is { } audioStream)
+        {
+            workerContext.HasAudioOutput = true;
+            var audioInput = new FFmpegPacketInput(audioStream, Demuxer.AudioPackets, packetGeneration);
             var audioCallbacks = new AudioPlaybackWorkerCallbacks(
                 volume: _callbacks.Volume,
                 isMuted: _callbacks.IsMuted,
@@ -193,20 +203,56 @@ internal sealed partial class PlaybackPipeline : IAsyncDisposable
         var videoInput = new FFmpegPacketInput(Demuxer.VideoStream, Demuxer.VideoPackets, packetGeneration);
         var videoCallbacks = new VideoPlaybackWorkerCallbacks(
             frameReady: _frames.Queue,
-            // 播放时钟绑定：直接读取本代音频线程的时钟。
-            audioClock: () => AudioClock,
             bufferedDuration: () => Demuxer.VideoBufferedDuration,
             bufferedPacketCount: () => Demuxer.VideoPacketCount,
             videoCapabilities: _callbacks.VideoCapabilities,
+            needsFrame: _callbacks.NeedsFrame,
+            advancePosition: _callbacks.AdvancePosition,
             packetConsumed: packetConsumed);
-        _video = new FFmpegPacketVideoPlaybackWorker(workerContext, videoInput, _options, videoCallbacks);
+        _video = new FFmpegPacketVideoPlaybackWorker(workerContext, videoInput,
+            _forceSoftware ? _options with { VideoAcceleration = VideoAccelerationMode.Disabled } : _options, videoCallbacks, Demuxer.VideoWaiting);
         var videoTask = _video.RunAsync(token);
-        var audioTask = _audio?.RunAsync(token) ?? Task.CompletedTask;
+        var audioTask = _audio is null ? Task.CompletedTask : RunAudioAsync(_audio, token);
         _tasks.Add(videoTask);
         _tasks.Add(audioTask);
         Demuxer.ActivatePacketReading();
         Completion = RunToCompletionAsync(videoTask, audioTask, pumpTask);
     }
+
+    // 音频解码或设备失败只退役本代音频。共享读包失败、主动停止及控制提交失败仍走原错误路径。
+    private async Task RunAudioAsync(FFmpegPacketAudioPlaybackWorker audio, CancellationToken token)
+    {
+        try
+        {
+            var worker = audio.RunAsync(token);
+            _audioStarted = true;
+            // 仅观察设备调用，音频线程本身卡住时仍能唤醒共享读包线程。
+            // 不为每个播放器分配监控线程，正常解码也不需要逐包创建超时任务。
+            while (!worker.IsCompleted)
+            {
+                if (await Task.WhenAny(worker, Task.Delay(250)).ConfigureAwait(false) == worker) break;
+                if (!audio.DeviceStalled || worker.IsCompleted) continue;
+                _audioFailed = true;
+                audio.Dispose();
+                _audioLifetime.Track(worker, _instanceId);
+                Demuxer.DisableAudio();
+                _rates.SetAudioTrack(RateGeneration, false);
+                FluxEngine.Logger.Warning(nameof(PlaybackPipeline),
+                    $"SessionId={_instanceId} Event=AudioDeviceStalled");
+                return;
+            }
+            await worker.ConfigureAwait(false);
+        }
+        catch (Exception error) when (!token.IsCancellationRequested && !Demuxer.HasFailed && !HasControlFailure)
+        {
+            _audioFailed = true;
+            Demuxer.DisableAudio();
+            _rates.SetAudioTrack(RateGeneration, false);
+            FluxEngine.Logger.Error(nameof(PlaybackPipeline),
+                $"SessionId={_instanceId} Event=AudioDisabled", error);
+        }
+    }
+
     /// <summary>
     /// 解复用失败时中断暂停中的解码器，交由统一完成任务报告异常。
     /// </summary>
@@ -240,7 +286,7 @@ internal sealed partial class PlaybackPipeline : IAsyncDisposable
                 await completed.ConfigureAwait(false);
                 pending.Remove(completed);
 
-                if (!framesCompleted && demuxTask.IsCompletedSuccessfully && videoTask.IsCompletedSuccessfully)
+                if (!framesCompleted && demuxTask.IsCompletedSuccessfully && videoTask.IsCompletedSuccessfully && audioTask.IsCompletedSuccessfully)
                 {
                     _lifetime.Token.ThrowIfCancellationRequested();
                     _frames.Complete();
@@ -257,14 +303,16 @@ internal sealed partial class PlaybackPipeline : IAsyncDisposable
             throw;
         }
     }
-    /// <summary>
-    /// 修改当前设备的音量。
-    /// </summary>
-    public void SetVolume(double volume, bool muted) => _audioOutput?.SetVolume(volume, muted);
-    /// <summary>
-    /// 跳转时清除当前设备的旧采样。
-    /// </summary>
-    public void ClearAudio() => _audioOutput?.Clear();
+
+    public void RequestProgress(long version) => _frames.NotifyProgress(version);
+
+    public void VolumeChanged()
+    {
+        if (_audioFailed || _audio is null) return;
+        _audio.VolumeChanged();
+        _rates.Wake();
+        _callbacks.Timeline.Wake();
+    }
 
     /// <summary>
     /// 看门狗请求安全退出，原生对象仍由工作线程归还。
@@ -333,8 +381,10 @@ internal sealed partial class PlaybackPipeline : IAsyncDisposable
             Release(_frames.Dispose);
             Release(() => _video?.Dispose());
             Release(() => _audio?.Dispose());
+            // 设备调用开始前已将流参数复制进音频解码器。隔离后的工作器不再持有共享原生指针。
+            // 已启动的设备只由音频线程关闭，不能在驱动仍使用它时强制释放。
             Release(Demuxer.Dispose);
-            Release(() => _audioOutput?.Dispose());
+            if (!_audioStarted) Release(() => _audioOutput?.Dispose());
             Release(_lifetime.Dispose);
             if (errors.Count > 0)
                 throw new AggregateException("播放管线资源释放失败。", errors);

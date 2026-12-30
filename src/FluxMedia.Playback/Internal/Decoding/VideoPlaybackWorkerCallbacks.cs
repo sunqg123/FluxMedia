@@ -11,28 +11,25 @@ internal sealed class VideoPlaybackWorkerCallbacks
     /// <summary>
     /// 绑定本代管线的依赖，不接管资源释放。
     /// </summary>
-    public VideoPlaybackWorkerCallbacks(Action<VideoFrame> frameReady, Func<AudioClockSnapshot?> audioClock, Func<TimeSpan> bufferedDuration, Func<int> bufferedPacketCount, Func<VideoOutputCapabilities> videoCapabilities, FFmpegPacketConsumer? packetConsumed = null)
+    public VideoPlaybackWorkerCallbacks(Action<VideoFrame> frameReady, Func<TimeSpan> bufferedDuration, Func<int> bufferedPacketCount, Func<VideoOutputCapabilities> videoCapabilities,
+        Func<bool> needsFrame, Action<TimeSpan, long, long> advancePosition, FFmpegPacketConsumer? packetConsumed = null)
     {
         FrameReady = frameReady ?? throw new ArgumentNullException(nameof(frameReady));
-        AudioClock = audioClock ?? throw new ArgumentNullException(nameof(audioClock));
         BufferedDuration = bufferedDuration ?? throw new ArgumentNullException(nameof(bufferedDuration));
         BufferedPacketCount = bufferedPacketCount ?? throw new ArgumentNullException(nameof(bufferedPacketCount));
         VideoCapabilities = videoCapabilities ?? throw new ArgumentNullException(nameof(videoCapabilities));
+        NeedsFrame = needsFrame;
+        AdvancePosition = advancePosition;
         PacketConsumed = packetConsumed;
     }
+
+    public Func<bool> NeedsFrame { get; }
+    public Action<TimeSpan, long, long> AdvancePosition { get; }
 
     /// <summary>
     /// 接收解码后的有效视频帧。
     /// </summary>
     public Action<VideoFrame> FrameReady
-    {
-        get;
-    }
-
-    /// <summary>
-    /// 读取最新音频时钟信息。
-    /// </summary>
-    public Func<AudioClockSnapshot?> AudioClock
     {
         get;
     }

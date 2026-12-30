@@ -2,92 +2,19 @@ using FluxMedia.Core.Models;
 
 namespace FluxMedia.Playback.Internal;
 
-/// <summary>
-/// 共享一代管线的媒体信息与实时控制入口。
-/// </summary>
-internal sealed class PlaybackWorkerContext
+/// <summary>管线固定的输入属性，以及对同一会话时间线的只读访问和就绪通知。</summary>
+internal sealed class PlaybackWorkerContext(MediaSource source, Guid instanceId, bool isLive,
+    PlaybackTimingMode timingMode, IPlaybackTimeline timeline)
 {
-    /// <summary>
-    /// 绑定本代管线的依赖，不接管资源释放。
-    /// </summary>
-    public PlaybackWorkerContext(
-        MediaSource source,
-        Guid instanceId,
-        TimeSpan startPosition,
-        bool isLive,
-        PlaybackTimingMode timingMode,
-        Func<bool> isPaused,
-        Func<double> playbackRate,
-        Func<PlaybackResyncRequest> resync)
-    {
-        Source = source ?? throw new ArgumentNullException(nameof(source));
-        InstanceId = instanceId;
-        StartPosition = startPosition;
-        IsLive = isLive;
-        TimingMode = timingMode;
-        IsPaused = isPaused ?? throw new ArgumentNullException(nameof(isPaused));
-        PlaybackRate = playbackRate ?? throw new ArgumentNullException(nameof(playbackRate));
-        Resync = resync ?? throw new ArgumentNullException(nameof(resync));
-    }
+    public MediaSource Source { get; } = source;
+    public Guid InstanceId { get; } = instanceId;
+    public bool IsLive { get; } = isLive;
+    public PlaybackTimingMode TimingMode { get; } = timingMode;
+    public IPlaybackTimeline Timeline { get; } = timeline;
+    public PlaybackSnapshot Current => Timeline.Current;
 
-    /// <summary>
-    /// 媒体源。
-    /// </summary>
-    public MediaSource Source
-    {
-        get;
-    }
-
-    /// <summary>
-    /// 播放器标识。
-    /// </summary>
-    public Guid InstanceId
-    {
-        get;
-    }
-
-    /// <summary>
-    /// 管线起始位置。
-    /// </summary>
-    public TimeSpan StartPosition
-    {
-        get;
-    }
-
-    /// <summary>
-    /// 当前管线是否播放直播源。
-    /// </summary>
-    public bool IsLive { get; }
-
-    /// <summary>
-    /// 从已打开媒体继承的基础时序模式。
-    /// </summary>
-    public PlaybackTimingMode TimingMode
-    {
-        get;
-    }
-
-    /// <summary>
-    /// 读取当前暂停状态。
-    /// </summary>
-    public Func<bool> IsPaused
-    {
-        get;
-    }
-
-    /// <summary>
-    /// 读取当前倍速。
-    /// </summary>
-    public Func<double> PlaybackRate
-    {
-        get;
-    }
-
-    /// <summary>
-    /// 读取最新重同步请求。
-    /// </summary>
-    public Func<PlaybackResyncRequest> Resync
-    {
-        get;
-    }
+    // 未完成设备初始化时只使用启动保护上限。初始化成功后采用实际的写入预算。
+    public const int MaxPrerollMs = 200;
+    public volatile bool HasAudioOutput;
+    public volatile int AudioPrerollMs = MaxPrerollMs;
 }

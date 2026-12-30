@@ -5,10 +5,9 @@ namespace FluxMedia.Playback.Internal;
 /// </summary>
 internal sealed class AudioPlaybackTimeline
 {
-    /// <summary>
-    /// 直播时间戳跨过队列丢包或源流间断时重新锚定的阈值。
-    /// </summary>
-    private static readonly TimeSpan LiveDiscontinuity = TimeSpan.FromMilliseconds(150);
+    private TimeSpan? _expectedInput;
+    private TimeSpan _discardUntil;
+    public bool SegmentPending { get; private set; }
 
     /// <summary>
     /// 尚可能停留在设备中的倍速分段。
@@ -23,6 +22,16 @@ internal sealed class AudioPlaybackTimeline
     /// </summary>
     private double _mediaSeconds;
 
+    public bool HasWritten => _writtenSeconds > 0;
+    public TimeSpan NextPosition => PlaybackClock.MediaTime(_mediaSeconds);
+
+    // 丢弃严重过期的采样时，设备写入量保持不变，下一段从新的媒体位置开始。
+    public void Skip(double mediaSeconds)
+    {
+        _mediaSeconds += mediaSeconds;
+        _lastRate = 0;
+    }
+
     /// <summary>
     /// 最近写入的倍速。
     /// </summary>
@@ -33,29 +42,53 @@ internal sealed class AudioPlaybackTimeline
     /// </summary>
     public void Reset()
     {
+        DiscardOutput();
+        _mediaSeconds = 0;
+        _expectedInput = null;
+        _discardUntil = TimeSpan.Zero;
+        SegmentPending = false;
+    }
+
+    // 设备队列全部过期时，输入 PTS 和下一块 PCM 的起点仍然有效。
+    public void DiscardOutput()
+    {
         _segments.Clear();
         _writtenSeconds = 0;
         _lastRate = 1;
-        _mediaSeconds = 0;
     }
 
-    /// <summary>
-    /// 建立轨道起点，直播输入跳变时为后续采样建立新时间段。
-    /// </summary>
-    public void Anchor(TimeSpan position, double rate, bool isLive)
+    // 输入按原始采样区间比较，不能拿滤镜仍未输出的 PCM 时长判断断档。
+    public bool HasDiscontinuity(TimeSpan start, TimeSpan tolerance) =>
+        _expectedInput is { } expected && (start - expected).Duration() > tolerance;
+
+    public void AcceptInput(TimeSpan start, TimeSpan end, TimeSpan target, bool discontinuity, bool live)
     {
-        if (_segments.Count != 0 && (!isLive || position.TotalSeconds - _mediaSeconds < LiveDiscontinuity.TotalSeconds))
-            return;
-        _mediaSeconds = position.TotalSeconds;
-        _lastRate = rate;
-        _segments.AddLast((_writtenSeconds, _mediaSeconds, rate));
+        if (_expectedInput is null || discontinuity)
+        {
+            _discardUntil = !live && _expectedInput is { } previous && previous > target ? previous : target;
+            _mediaSeconds = start.TotalSeconds;
+            _lastRate = 0;
+            SegmentPending = true;
+        }
+        _expectedInput = live || !_expectedInput.HasValue || end > _expectedInput.Value ? end : _expectedInput;
+    }
+
+    // 跨越 Seek 目标或与上段重叠的第一块 PCM 只保留有效后缀。
+    public int TrimLeadingSamples(int samples, int sampleRate, double rate)
+    {
+        if (!SegmentPending) return 0;
+        var before = (_discardUntil.TotalSeconds - _mediaSeconds) * sampleRate / rate;
+        var skip = (int)Math.Clamp(Math.Ceiling(before - 0.001), 0, samples);
+        if (skip > 0) Skip(skip * rate / sampleRate);
+        return skip;
     }
 
     /// <summary>
     /// 记录本次 PCM 的设备时长与倍速。
     /// </summary>
-    public void Append(double seconds, double rate)
+    public void Append(double seconds, double rate, double mediaSeconds)
     {
+        SegmentPending = false;
         // 只在变速时增加分段，普通音频帧不分配节点。
         if (_segments.Count == 0 || _lastRate != rate)
         {
@@ -63,7 +96,7 @@ internal sealed class AudioPlaybackTimeline
         }
         _lastRate = rate;
         _writtenSeconds += seconds;
-        _mediaSeconds += seconds * rate;
+        _mediaSeconds += mediaSeconds;
     }
 
     /// <summary>

@@ -5,6 +5,7 @@ using Avalonia.Media.Imaging;
 using Avalonia.Platform;
 using Avalonia.Rendering.Composition;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using FluxMedia.Core.Models;
 using FluxMedia.Playback;
 using LogConverge.Sharp;
@@ -60,6 +61,9 @@ public sealed class FluxPlayerView : UserControl
     /// 是否已安排一次界面渲染。
     /// </summary>
     private bool _renderQueued;
+    private int _pendingGpu;
+    private bool _suspended;
+    private Visual[] _ancestors = Array.Empty<Visual>();
 
     /// <summary>
     /// 清空或换播放器后拒绝旧的显示提交。
@@ -110,6 +114,37 @@ public sealed class FluxPlayerView : UserControl
     /// 实际提交显示的视频帧总数。
     /// </summary>
     private long _renderedFrameCount;
+
+    private (long Timeline, long Sequence, TimeSpan Timestamp) _submitted;
+    private event Action? FrameSubmitted;
+
+    /// <summary>在 UI 线程等待指定帧完成控件提交。隐藏时不会提交，调用方可取消等待。</summary>
+    public async Task WaitForFrameAsync(long timelineId, long sequence, TimeSpan timestamp, CancellationToken cancellationToken)
+    {
+        Dispatcher.UIThread.VerifyAccess();
+        cancellationToken.ThrowIfCancellationRequested();
+        var expected = (timelineId, sequence, timestamp);
+        if (_submitted == expected) return;
+        var done = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
+        void CheckFrame()
+        {
+            if (_submitted == expected) done.TrySetResult(true);
+        }
+        FrameSubmitted += CheckFrame;
+        try
+        {
+            using var registration = cancellationToken.Register(() => done.TrySetCanceled(cancellationToken));
+            await done.Task;
+        }
+        finally { FrameSubmitted -= CheckFrame; }
+    }
+
+    private void ConfirmSubmission(VideoFrame frame)
+    {
+        _submitted = (frame.TimelineId, frame.Sequence, frame.Timestamp);
+        Interlocked.Increment(ref _renderedFrameCount);
+        FrameSubmitted?.Invoke();
+    }
 
     /// <summary>
     /// 渲染前被更新帧替换的帧数。
@@ -178,6 +213,7 @@ public sealed class FluxPlayerView : UserControl
         lock (_frameSync)
         {
             _displayVersion++;
+            _submitted = default;
             _latestFrame?.Dispose();
             _latestFrame = null;
             _renderQueued = false;
@@ -199,6 +235,10 @@ public sealed class FluxPlayerView : UserControl
     {
         base.OnAttachedToVisualTree(e);
         _isDetached = false;
+        _ancestors = this.GetVisualAncestors().ToArray();
+        foreach (var ancestor in _ancestors)
+            ancestor.PropertyChanged += OnAncestorPropertyChanged;
+        UpdateVisibility();
         var version = ++_attachmentVersion;
         AttachPlayer(Player);
         SubscribeToPlayer();
@@ -211,6 +251,9 @@ public sealed class FluxPlayerView : UserControl
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         _isDetached = true;
+        foreach (var ancestor in _ancestors)
+            ancestor.PropertyChanged -= OnAncestorPropertyChanged;
+        _ancestors = Array.Empty<Visual>();
         _attachmentVersion++;
         UnsubscribeFromPlayer();
         Clear();
@@ -229,9 +272,40 @@ public sealed class FluxPlayerView : UserControl
             AttachPlayer(change.GetNewValue<Player?>());
             ConfigurePlayerVideoOutput();
         }
+        else if (change.Property == IsVisibleProperty && !_isDetached)
+        {
+            UpdateVisibility();
+        }
         else if (change.Property == StretchProperty)
         {
             _image.Stretch = change.GetNewValue<Stretch>();
+        }
+    }
+
+    private void OnAncestorPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs change)
+    {
+        // Avalonia 11 和 12 的 WindowStateProperty 字段类型不同，按公共属性名识别变更。
+        if (change.Property == IsVisibleProperty || (sender is Window && change.Property.Name == nameof(Window.WindowState)))
+            UpdateVisibility();
+    }
+
+    // 只在 UI 线程读取可见性。隐藏时保留最新租约，以便恢复已暂停的画面和隐藏期间的 Seek。
+    private void UpdateVisibility()
+    {
+        var hidden = !IsVisible || _ancestors.Any(v => !v.IsVisible || v is Window { WindowState: WindowState.Minimized });
+        lock (_frameSync)
+        {
+            if (hidden == _suspended) return;
+            _suspended = hidden;
+            // 直播在后台仍推进。恢复后等待新帧，不能把隐藏前积压的画面重新提交给 GPU。
+            // 暂停和逐帧预览可能只有一张有效画面，必须保留。
+            if (!hidden && _latestFrame is { } pending &&
+                (!pending.Frame.IsCurrent || _attachedPlayer is { IsLive: true, IsPlaying: true }))
+            {
+                _latestFrame = null;
+                pending.Dispose();
+            }
+            QueueRenderIfNeeded();
         }
     }
 
@@ -275,7 +349,7 @@ public sealed class FluxPlayerView : UserControl
     {
         if (_isDetached || _isSubscribed || _attachedPlayer is null)
             return;
-        _attachedPlayer.VideoFrameReady += OnVideoFrameReady;
+        _attachedPlayer.SubscribeDisplay(OnVideoFrameReady, NeedsDisplayFrame);
         _isSubscribed = true;
     }
 
@@ -286,8 +360,15 @@ public sealed class FluxPlayerView : UserControl
     {
         if (!_isSubscribed || _attachedPlayer is null)
             return;
-        _attachedPlayer.VideoFrameReady -= OnVideoFrameReady;
+        _attachedPlayer.UnsubscribeDisplay(OnVideoFrameReady, NeedsDisplayFrame);
         _isSubscribed = false;
+    }
+
+    // 解码线程只读本地状态，不访问 Avalonia 属性。公开订阅、首帧和定位由核心优先处理。
+    private bool NeedsDisplayFrame()
+    {
+        lock (_frameSync)
+            return !_isDetached && !_suspended && _latestFrame is null && _pendingGpu < GpuVideoPresenter.MaxPending;
     }
 
     /// <summary>
@@ -295,7 +376,6 @@ public sealed class FluxPlayerView : UserControl
     /// </summary>
     private void OnVideoFrameReady(object? sender, PlaybackVideoFrameEventArgs args)
     {
-        long version;
         lock (_frameSync)
         {
             if (_isDetached || !ReferenceEquals(sender, _attachedPlayer) || !args.Frame.IsCurrent)
@@ -308,12 +388,29 @@ public sealed class FluxPlayerView : UserControl
                 Interlocked.Increment(ref _replacedFrameCount);
             }
             _latestFrame = lease;
-            if (_renderQueued)
-                return;
-            _renderQueued = true;
-            version = _displayVersion;
+            QueueRenderIfNeeded();
         }
-        Dispatcher.UIThread.Post(() => RenderLatestFrame(version), DispatcherPriority.Render);
+    }
+
+    // 持有 _frameSync 时调用。同一刷新只提交一帧，不在 UI 线程等待上一批合成完成。
+    private void QueueRenderIfNeeded()
+    {
+        if (_isDetached || _suspended || _renderQueued || _latestFrame is null ||
+            _pendingGpu >= GpuVideoPresenter.MaxPending) return;
+        _renderQueued = true;
+        var version = _displayVersion;
+        Dispatcher.UIThread.Post(() => ScheduleRender(version), DispatcherPriority.Render);
+    }
+
+    private void ScheduleRender(long version)
+    {
+        if (_isDetached || version != _displayVersion) return;
+        if (Player?.IsPlaying == true && TopLevel.GetTopLevel(this) is { } topLevel)
+        {
+            topLevel.RequestAnimationFrame(_ => RenderLatestFrame(version));
+            return;
+        }
+        RenderLatestFrame(version);
     }
 
     /// <summary>
@@ -326,6 +423,11 @@ public sealed class FluxPlayerView : UserControl
         {
             if (_isDetached || version != _displayVersion)
                 return;
+            if (_suspended)
+            {
+                _renderQueued = false;
+                return;
+            }
             lease = _latestFrame;
             _latestFrame = null;
         }
@@ -337,7 +439,9 @@ public sealed class FluxPlayerView : UserControl
         var presenter = _gpuPresenter;
         if (lease.Frame.IsCurrent && lease.Frame.GpuSurface is not null && presenter is not null)
         {
+            lock (_frameSync) _pendingGpu++;
             _ = PresentGpuFrameAsync(lease, presenter, version);
+            CompleteRender(version);
             return;
         }
         try
@@ -373,12 +477,12 @@ public sealed class FluxPlayerView : UserControl
             _image.Source = _bitmap;
         }
         Interlocked.Exchange(ref _lastUploadElapsedTicks, ElapsedSince(startedAt).Ticks);
-        Interlocked.Increment(ref _renderedFrameCount);
-        if (_gpuVisual is not null)
+        if (_gpuFramePresented && _gpuVisual is not null)
             _gpuVisual.Surface = null;
         _gpuFramePresented = false;
-        _image.IsVisible = true;
+        if (!_image.IsVisible) _image.IsVisible = true;
         _image.InvalidateVisual();
+        ConfirmSubmission(frame);
     }
 
     /// <summary>
@@ -461,8 +565,8 @@ public sealed class FluxPlayerView : UserControl
             }
             _gpuFramePresented = true;
             _gpuPresentationError = null;
-            _image.IsVisible = false;
-            Interlocked.Increment(ref _renderedFrameCount);
+            if (_image.IsVisible) _image.IsVisible = false;
+            ConfirmSubmission(lease.Frame);
         }
         catch (Exception exception)
         {
@@ -479,7 +583,11 @@ public sealed class FluxPlayerView : UserControl
         finally
         {
             lease.Dispose();
-            CompleteRender(version);
+            lock (_frameSync)
+            {
+                _pendingGpu--;
+                QueueRenderIfNeeded();
+            }
         }
     }
 
@@ -498,11 +606,8 @@ public sealed class FluxPlayerView : UserControl
             if (_isDetached || version != _displayVersion)
                 return;
             _renderQueued = false;
-            if (_latestFrame is null)
-                return;
-            _renderQueued = true;
+            QueueRenderIfNeeded();
         }
-        Dispatcher.UIThread.Post(() => RenderLatestFrame(version), DispatcherPriority.Render);
     }
 
     /// <summary>

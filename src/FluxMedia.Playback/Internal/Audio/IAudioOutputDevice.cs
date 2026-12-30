@@ -14,6 +14,11 @@ internal interface IAudioOutputDevice : IDisposable
     }
 
     /// <summary>
+    /// 设备已具备开始播放第一批采样的条件。
+    /// </summary>
+    bool IsPrimed { get; }
+
+    /// <summary>
     /// 后端名称。
     /// </summary>
     string BackendName
@@ -40,7 +45,7 @@ internal interface IAudioOutputDevice : IDisposable
     /// <summary>
     /// 按采样率和声道数初始化 PCM 音频输出。
     /// </summary>
-    void Initialize(int sampleRate, int channels);
+    void Initialize(int sampleRate, int channels, AudioBufferPlan plan);
 
     /// <summary>
     /// 启动或恢复音频输出。
@@ -68,14 +73,12 @@ internal interface IAudioOutputDevice : IDisposable
     void SetVolume(double volume, bool muted);
 
     /// <summary>
-    /// 获取设备中尚未播放的音频时长。
+    /// 同时采集软件队列时长和设备延迟，避免重复计算刚移交的采样。
     /// </summary>
-    TimeSpan GetBufferedDuration();
+    TimeSpan GetBufferedDuration(out TimeSpan delay);
 
-    /// <summary>
-    /// 获取音频设备的输出延迟。
-    /// </summary>
-    TimeSpan GetDeviceDelay();
+    /// <summary>输入结束时启动尚未满一批的采样并返回实际剩余时长。</summary>
+    TimeSpan DrainRemaining();
 
     /// <summary>
     /// 写入数据供后续处理。

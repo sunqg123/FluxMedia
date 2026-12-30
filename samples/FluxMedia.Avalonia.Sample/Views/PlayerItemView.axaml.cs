@@ -55,6 +55,15 @@ public sealed partial class PlayerItemView : UserControl
     /// 示例操作面板的视图模型。
     /// </summary>
     private PlayerItemViewModel? _panel;
+    public static readonly DirectProperty<PlayerItemView, PlayerItemViewModel?> PanelProperty =
+        AvaloniaProperty.RegisterDirect<PlayerItemView, PlayerItemViewModel?>(nameof(Panel), view => view.Panel);
+
+    // 两种控制栏通过当前卡片访问逐帧状态，播放器的通用绑定仍按时间工作。
+    public PlayerItemViewModel? Panel
+    {
+        get => _panel;
+        private set => SetAndRaise(PanelProperty, ref _panel, value);
+    }
 
     /// <summary>
     /// 卡片是否已挂载到可视树。
@@ -118,8 +127,8 @@ public sealed partial class PlayerItemView : UserControl
     protected override void OnDetachedFromVisualTree(VisualTreeAttachmentEventArgs e)
     {
         _isAttached = false;
-        _panel?.Dispose();
-        _panel = null;
+        Panel?.Dispose();
+        Panel = null;
         _editor.DataContext = null;
         base.OnDetachedFromVisualTree(e);
     }
@@ -141,16 +150,16 @@ public sealed partial class PlayerItemView : UserControl
     /// </summary>
     private void AttachPanel()
     {
-        _panel?.Dispose();
-        _panel = DataContext is Player player ? new PlayerItemViewModel(player, BrowseMediaAsync, ReadVideoDiagnostics) : null;
-        _editor.DataContext = _panel;
+        Panel?.Dispose();
+        Panel = DataContext is Player player ? new PlayerItemViewModel(player, BrowseMediaAsync, FindVideoView) : null;
+        _editor.DataContext = Panel;
     }
 
     /// <summary>
-    /// 读取当前视频控件的显示快照。
+    /// 查找当前视频控件。
     /// </summary>
-    private FluxPlayerViewDiagnosticInfo? ReadVideoDiagnostics()
-        => _playbackControl.GetVisualDescendants().OfType<FluxPlayerView>().FirstOrDefault()?.GetDiagnosticInfo();
+    private FluxPlayerView? FindVideoView()
+        => _playbackControl.GetVisualDescendants().OfType<FluxPlayerView>().FirstOrDefault();
 
     /// <summary>
     /// 打开媒体文件选择窗口。

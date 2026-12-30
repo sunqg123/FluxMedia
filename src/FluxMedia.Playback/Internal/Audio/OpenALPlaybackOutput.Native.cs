@@ -13,7 +13,25 @@ internal sealed partial class OpenALPlaybackOutput
         /// <summary>
         /// 是否 macOS 操作系统。
         /// </summary>
-        private static bool IsMacOS => RuntimeInformation.IsOSPlatform(OSPlatform.OSX);
+        internal static readonly bool IsMacOS = RuntimeInformation.IsOSPlatform(OSPlatform.OSX);
+
+        internal static T? Find<T>(string extension, string name, IntPtr device = default) where T : Delegate
+        {
+            IntPtr address;
+            if (device != IntPtr.Zero)
+            {
+                if ((IsMacOS ? MacOS.HasDeviceExtension(device, extension) : Linux.HasDeviceExtension(device, extension)) == 0)
+                    return null;
+                address = IsMacOS ? MacOS.GetDeviceProc(device, name) : Linux.GetDeviceProc(device, name);
+            }
+            else
+            {
+                if ((IsMacOS ? MacOS.HasExtension(extension) : Linux.HasExtension(extension)) == 0)
+                    return null;
+                address = IsMacOS ? MacOS.GetProc(name) : Linux.GetProc(name);
+            }
+            return address == IntPtr.Zero ? null : Marshal.GetDelegateForFunctionPointer<T>(address);
+        }
 
         /// <summary>
         /// 调用 OpenAL 打开音频设备。
@@ -188,7 +206,7 @@ internal sealed partial class OpenALPlaybackOutput
         /// <summary>
         /// 将 PCM 数据上传到 OpenAL 缓冲区。
         /// </summary>
-        internal static void AlBufferData(uint buffer, int format, byte[] data, int size, int frequency)
+        internal static void AlBufferData(uint buffer, int format, IntPtr data, int size, int frequency)
         {
             if (IsMacOS)
             {

@@ -26,7 +26,7 @@ internal sealed class VideoFrameEpoch
     private int _prerollFrames;
 
     /// <summary>
-    /// 本代视频已出帧或已无后续帧，可以开始输出音频。
+    /// 本代视频已出帧。
     /// </summary>
     private bool _videoReady;
 
@@ -41,7 +41,7 @@ internal sealed class VideoFrameEpoch
     public int PrerollFrames => Volatile.Read(ref _prerollFrames);
 
     /// <summary>
-    /// 音频首批采样能否进入设备。
+    /// 首帧是否已交付。
     /// </summary>
     public bool IsVideoReady => Volatile.Read(ref _videoReady);
 
@@ -51,12 +51,9 @@ internal sealed class VideoFrameEpoch
     public void AdvancePreroll() => Interlocked.Increment(ref _prerollFrames);
 
     /// <summary>
-    /// 通知同代音频线程视频已就绪或已排空。
+    /// 标记本代已提交首帧，暂停预览到此为止。
     /// </summary>
     public void MarkVideoReady() => Volatile.Write(ref _videoReady, true);
 
-    /// <summary>
-    /// 一次性废弃当前代。
-    /// </summary>
     public void Invalidate() => Interlocked.Exchange(ref _valid, 0);
 }

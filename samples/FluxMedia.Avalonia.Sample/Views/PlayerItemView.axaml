@@ -4,6 +4,7 @@
     xmlns:flux="clr-namespace:FluxMedia.Avalonia;assembly=FluxMedia.Avalonia"
     xmlns:playback="clr-namespace:FluxMedia.Playback;assembly=FluxMedia.Playback"
     xmlns:presentation="clr-namespace:FluxMedia.Avalonia.Bindings;assembly=FluxMedia.Avalonia"
+    xmlns:views="using:FluxMedia.Avalonia.Sample.Views"
     xmlns:vm="clr-namespace:FluxMedia.Avalonia.Sample.ViewModels"
     xmlns:conv="using:Avalonia.Data.Converters"
     x:Class="FluxMedia.Avalonia.Sample.Views.PlayerItemView"
@@ -84,6 +85,22 @@
         <StreamGeometry x:Key="RecordIcon">
             M 12,3 A 9,9 0 1 1 12,21 A 9,9 0 1 1 12,3 Z
         </StreamGeometry>
+        <!-- 同一进度条位置只显示一种刻度，切换模式时避免秒数与帧号互相回写。 -->
+        <DataTemplate x:Key="PlaybackProgress" x:DataType="presentation:PlayerBinding">
+            <Grid Height="20">
+                <Slider Minimum="0" Maximum="{Binding DurationSeconds, FallbackValue=1}"
+                        Value="{Binding PositionSeconds, Mode=TwoWay}" MinHeight="20"
+                        IsEnabled="{Binding CanSeek}" IsVisible="{Binding !#FrameProgress.IsVisible}"
+                        AutomationProperties.Name="播放进度" ToolTip.Tip="播放进度" />
+                <Slider x:Name="FrameProgress" x:DataType="vm:PlayerItemViewModel"
+                        DataContext="{Binding $parent[views:PlayerItemView].Panel}"
+                        Minimum="0" Maximum="{Binding FrameMaximum}" MinHeight="20"
+                        Value="{Binding FrameNumber, Mode=TwoWay}"
+                        TickFrequency="1" IsSnapToTickEnabled="True" SmallChange="1" LargeChange="1"
+                        IsVisible="{Binding FrameMode, FallbackValue=False}" IsEnabled="{Binding !FrameBusy}"
+                        AutomationProperties.Name="逐帧进度" ToolTip.Tip="{Binding FrameLabel}" />
+            </Grid>
+        </DataTemplate>
         <!-- 示例控制栏，样式与文字不进入类库。 -->
         <DataTemplate
             x:Key="StandardControlBar"
@@ -107,14 +124,9 @@
                     </LinearGradientBrush>
                 </Border.Background>
                 <Grid RowDefinitions="20,Auto,Auto,Auto,Auto">
-                    <Slider
-                        Minimum="0"
-                        Maximum="{Binding DurationSeconds, FallbackValue=1}"
-                        Value="{Binding PositionSeconds, Mode=TwoWay}"
-                        IsEnabled="{Binding CanSeek}"
-                        Height="20"
-                        MinHeight="20"
-                        ToolTip.Tip="播放进度" />
+                    <ContentControl Content="{Binding}"
+                                    HorizontalContentAlignment="Stretch" VerticalAlignment="Center"
+                                    ContentTemplate="{StaticResource PlaybackProgress}" />
                     <Grid
                         Grid.Row="1"
                         ColumnDefinitions="Auto,*,Auto,Auto,Auto"
@@ -316,16 +328,9 @@
                             Height="15"
                             Stretch="Uniform" />
                     </Button>
-                    <Slider
-                        Grid.Column="1"
-                        Minimum="0"
-                        Maximum="{Binding DurationSeconds, FallbackValue=1}"
-                        Value="{Binding PositionSeconds, Mode=TwoWay}"
-                        IsEnabled="{Binding CanSeek}"
-                        Height="20"
-                        MinHeight="20"
-                        VerticalAlignment="Center"
-                        Margin="12,0" />
+                    <ContentControl Grid.Column="1" Margin="12,0" Content="{Binding}"
+                                    HorizontalContentAlignment="Stretch" VerticalAlignment="Center"
+                                    ContentTemplate="{StaticResource PlaybackProgress}" />
                     <Button
                         Grid.Column="2"
                         Classes="icon"
@@ -461,6 +466,24 @@
                     Foreground="#FDA4AF"
                     TextWrapping="Wrap"
                     IsVisible="{Binding ErrorText, Converter={x:Static conv:StringConverters.IsNotNullOrEmpty}}" />
+                <StackPanel Spacing="6">
+                    <WrapPanel>
+                        <Button Content="逐帧分析" Command="{Binding FrameModeCommand}"
+                                IsEnabled="{Binding CanAnalyze}" IsVisible="{Binding !FrameMode}"
+                                ToolTip.Tip="暂停并建立帧索引，然后左右拖动播放进度条" />
+                        <Button Margin="0,0,6,0" Content="退出分析" Command="{Binding ExitFrameModeCommand}"
+                                IsVisible="{Binding FrameMode}" IsEnabled="{Binding !FrameOperationActive}" />
+                        <Button Margin="0,0,6,0" Content="逐帧播放" Command="{Binding PlayFramesCommand}"
+                                IsVisible="{Binding FrameMode}" IsEnabled="{Binding !FrameOperationActive}" />
+                        <Button Content="取消" Command="{Binding CancelFramesCommand}" IsVisible="{Binding FrameOperationActive}" />
+                    </WrapPanel>
+                    <WrapPanel IsVisible="{Binding FrameMode}">
+                        <TextBlock Text="{Binding FrameLabel}" VerticalAlignment="Center" Margin="0,0,12,0"
+                                   Foreground="#7DB4FF" FontSize="12" />
+                        <CheckBox Content="拖动时逐帧显示" FontSize="12"
+                                  IsChecked="{Binding ShowIntermediateFrames, Mode=TwoWay}" />
+                    </WrapPanel>
+                </StackPanel>
                 <StackPanel Spacing="10">
                     <TextBlock
                         Text="录制 / 诊断"
