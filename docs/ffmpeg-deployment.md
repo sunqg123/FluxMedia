@@ -1,6 +1,6 @@
 # FFmpeg 原生库部署与版本切换
 
-FluxMedia 1.1.12 使用 `FFmpeg.AutoGen 9.0.1.1`。NuGet 包不分发 FFmpeg 原生库，应用需要部署匹配该 ABI、操作系统和进程架构的共享库。
+FluxMedia 1.1.13 使用 `FFmpeg.AutoGen 9.0.1.1`。NuGet 包不分发 FFmpeg 原生库，应用需要部署匹配该 ABI、操作系统和进程架构的共享库。
 
 ## 业务程序发布
 

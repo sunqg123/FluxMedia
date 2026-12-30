@@ -5,6 +5,7 @@
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <FFmpegAutoGenVersion Condition="'$(FFmpegAutoGenVersion)' == ''">9.0.1.1</FFmpegAutoGenVersion>
     <RepositoryUrl>https://github.com/sunqg123/FluxMedia</RepositoryUrl>
-    <FluxMediaVersion>1.1.11</FluxMediaVersion>
+    <PackageProjectUrl>$(RepositoryUrl)</PackageProjectUrl>
+    <FluxMediaVersion>1.1.13</FluxMediaVersion>
   </PropertyGroup>
 </Project>

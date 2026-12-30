@@ -12,7 +12,7 @@
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
     <IncludeSymbols>false</IncludeSymbols>
-    <PackageReleaseNotes>Updates FluxMedia.Playback to $(FluxMediaVersion) with the OpenAL playback stall fix.</PackageReleaseNotes>
+    <PackageReleaseNotes>Uses FluxMedia.Playback $(FluxMediaVersion). Adds WaitForFrameAsync to track submission of a specific video frame. Improves frame delivery when multiple views share a player and when views are hidden or restored.</PackageReleaseNotes>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);CS1591</NoWarn>
     <PackageReadmeFile>README.md</PackageReadmeFile>

@@ -16,7 +16,7 @@
     <DebugType>none</DebugType>
     <DebugSymbols>false</DebugSymbols>
     <IncludeSymbols>false</IncludeSymbols>
-    <PackageReleaseNotes>Fixes a playback stall in the OpenAL audio backend by reclaiming completed buffers when measuring the remaining audio. Linux audio requires libopenal.so.1. Applications supply the native FFmpeg libraries that match the FFmpeg.AutoGen $(FFmpegAutoGenVersion) binding ABI.</PackageReleaseNotes>
+    <PackageReleaseNotes>Schedules audio and video against a shared playback clock. Adds timestamp-based and frame-index seeking for local video, independent asynchronous frame readers and isolation for stalled audio devices. Seek completion no longer waits for frame event handlers. Use asynchronous stop and shutdown in player callbacks.</PackageReleaseNotes>
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <NoWarn>$(NoWarn);NU5128;CS1591</NoWarn>
   </PropertyGroup>
